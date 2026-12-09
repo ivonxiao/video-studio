@@ -1,0 +1,14 @@
+{
+  "name": "video-studio-admin",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": { "build": "vite build" },
+  "dependencies": {
+    "@ant-design/icons": "^6.3.4",
+    "antd": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": { "vite": "^7.0.0" }
+}

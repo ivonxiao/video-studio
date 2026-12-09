@@ -1,0 +1,24 @@
+{
+  "show_id": "the-loan",
+  "market_id": "us-en",
+  "country": "US",
+  "locale": "en-US",
+  "sources": [
+    {"id": "loan-amount", "kind": "fact", "text": "The loan is USD 40,000."},
+    {"id": "e01-line-a", "kind": "dialogue", "text": "You owe me forty thousand dollars.", "episode_id": "e01", "start_ms": 13000, "end_ms": 15800, "fact_ids": ["loan-amount"]},
+    {"id": "e02-line-a", "kind": "dialogue", "text": "The forty-thousand-dollar loan was yours all along.", "episode_id": "e02", "start_ms": 39000, "end_ms": 42000, "fact_ids": ["loan-amount"]},
+    {"id": "e02-line-b", "kind": "dialogue", "text": "Leave the door open.", "episode_id": "e02", "start_ms": 44000, "end_ms": 45500}
+  ],
+  "artifacts": [
+    {"id": "e01-dub-a", "kind": "dub", "episode_id": "e01", "inputs": ["e01-line-a"]},
+    {"id": "e01-sub-a", "kind": "subtitle", "episode_id": "e01", "inputs": ["e01-line-a"]},
+    {"id": "e01-lips-a", "kind": "lip_sync", "episode_id": "e01", "inputs": ["e01-dub-a"]},
+    {"id": "e01-picture", "kind": "episode_render", "episode_id": "e01", "inputs": ["e01-dub-a", "e01-sub-a", "e01-lips-a"]},
+    {"id": "e02-dub-a", "kind": "dub", "episode_id": "e02", "inputs": ["e02-line-a"]},
+    {"id": "e02-sub-a", "kind": "subtitle", "episode_id": "e02", "inputs": ["e02-line-a"]},
+    {"id": "e02-lips-a", "kind": "lip_sync", "episode_id": "e02", "inputs": ["e02-dub-a"]},
+    {"id": "e02-note", "kind": "screen_text", "episode_id": "e02", "inputs": ["loan-amount"]},
+    {"id": "e02-dub-b", "kind": "dub", "episode_id": "e02", "inputs": ["e02-line-b"]},
+    {"id": "e02-picture", "kind": "episode_render", "episode_id": "e02", "inputs": ["e02-note", "e02-dub-a", "e02-lips-a", "e02-sub-a", "e02-dub-b"]}
+  ]
+}

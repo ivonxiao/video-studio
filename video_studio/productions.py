@@ -1,0 +1,1737 @@
+import fcntl
+import hashlib
+import json
+import logging
+import re
+import os
+import subprocess
+from contextlib import asynccontextmanager, nullcontext
+from datetime import datetime, timezone
+from functools import cached_property
+from tempfile import NamedTemporaryFile
+from threading import Lock, Semaphore, Thread
+from uuid import UUID, uuid4
+
+import httpx
+from cryptography.fernet import Fernet
+from fastapi import APIRouter, Body, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import Field, SecretStr
+
+from . import render_media as media, storyboard, native_av, director, source_shots, segment_versions, video_work
+from .continuity import ShotReview
+from .local_models import LocalModels
+from .model_errors import ModelFailure
+from .store import Store, NotFound
+from . import production_restart, story_context, video_prompt, character_names
+from .art_direction import ArtDirection
+from .localized_art import prepare_asset_designs
+from .photo_props import is_photo
+from .candidate_links import link_pending_candidates
+from .llm_usage import check_run_active, run_guard, run_scope
+from .domain import StrictModel
+from .projects import ProjectStore
+from .video_models import MODELS, MODEL_OPTIONS, VideoFamily
+from .render_services import (MEDIA_SERVICES, DEFAULT_VIDEO_CONCURRENCY, MAX_VIDEO_CONCURRENCY, ImageRejected,
+                              MediaEdit, MediaProfile, MediaServices, Rejected, ServiceFailure, image_type)
+
+
+class Resume(StrictModel):
+    task_id: str | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,160}$")
+    resubmit: bool = False
+
+
+class VideoSelection(StrictModel):
+    family: VideoFamily
+    revision: int
+
+
+class ResolutionEdit(StrictModel):
+    revision: int
+    resolution: str
+
+
+class LineEdit(StrictModel):
+    revision: int
+    text: str = Field(min_length=1,max_length=1000)
+
+
+class PromptMention(StrictModel):
+    shot: int = Field(ge=1)
+    asset_id: UUID
+
+
+class PromptEdit(StrictModel):
+    revision: int
+    prompt: str
+    mentions: list[PromptMention] = Field(default_factory=list,max_length=200)
+    editable_body: bool = False
+    sync_shot_references: bool = False
+    reference_layout: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+
+
+class PromptMentionPreview(StrictModel):
+    revision: int
+    mentions: list[PromptMention] = Field(default_factory=list,max_length=200)
+    addition: PromptMention
+    before: str
+    after: str
+    reference_layout: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+
+
+class PromptPreview(StrictModel):
+    revision: int
+    prompt: str
+
+
+class ShotReferenceEdit(StrictModel):
+    revision: int
+    shot: int = Field(ge=1)
+    asset_ids: list[UUID] | None = Field(max_length=30)
+
+
+def can_edit_segment(run,job):
+    return (run.get("pipeline")=="native_av" and run["board"]["released"]
+            and bool(job.get("prompt")) and production_restart.idle(run)
+            and not job.get("submitting") and (not job.get("task") or job.get("done")))
+
+
+def can_localize_character_names(run):
+    cast=character_names.roles(run)
+    names=run.get("character_names",{})
+    episodes=run["episodes"]
+    pending_dialogue=any(character_names.needs_dialogue_names(ep) or character_names.needs_dialogue_application(ep)
+                         for ep in episodes)
+    return bool(run.get("pipeline")=="native_av" and run.get("board",{}).get("released")
+                and production_restart.idle(run) and not video_work.manual(run)
+                and not run.get("character_names_pending")
+                and (pending_dialogue or cast and (not run.get("character_names_applied") or
+                     any(a["candidate"] not in names for a in cast)))
+                and any(ep.get("lines") or any(job.get("prompt") for job in ep.get("jobs",[])) for ep in episodes)
+                and all(not job.get("submitting") and (not job.get("task") or job.get("done"))
+                        for ep in episodes for job in ep.get("jobs",[])))
+
+
+def set_shot_references(run,ep,job,shot,keys):
+    storyboard.require(shot in job["shots"],"请选择此分段内的原片镜头")
+    images=run["board"]["images"]
+    if keys is not None:
+        storyboard.require(all(images.get(key,{}).get("kind") in {"characters","settings","props"}
+                               and images[key]["status"]=="approved" for key in keys),"请选择已核准的资产定稿")
+        storyboard.require(not any(images[key].get("parent") in keys for key in keys),
+                           "请为同一角色选择基础形象或具体造型")
+    slot=native_av.prompt_slot(run["video_family"],job)
+    overrides=ep.setdefault("shot_reference_edits",{})
+    edits=overrides.setdefault(slot,{})
+    if keys is None:
+        edits.pop(str(shot),None)
+        if not edits:
+            overrides.pop(slot)
+    else:
+        edits[str(shot)]=keys
+
+
+def apply_prompt_mentions(run,ep,job,mentions):
+    additions={}
+    for mention in mentions:
+        shot=mention.shot-1
+        storyboard.require(shot in job["shots"],"请选择此分段内的原片镜头")
+        if shot not in additions:
+            additions[shot]=list(native_av.job_shot_assets(run,ep,job,shot))
+        asset=str(mention.asset_id)
+        if asset not in additions[shot]:
+            additions[shot].append(asset)
+    for shot,keys in additions.items():
+        if keys!=native_av.job_shot_assets(run,ep,job,shot):
+            set_shot_references(run,ep,job,shot,keys)
+
+
+def sync_prompt_references(run,ep,job,prompt):
+    mentions=video_prompt.editor_mentions(run["board"]["images"])
+    references=video_prompt.editor_references(prompt,mentions)
+    for shot,desired in references.items():
+        storyboard.require(shot in job["shots"],"提示词中的镜号不属于当前分段")
+        current=native_av.job_shot_assets(run,ep,job,shot)
+        keys=[key for key in current if key in desired]+[key for key in desired if key not in current]
+        if keys!=current:
+            set_shot_references(run,ep,job,shot,keys)
+
+
+class AssetBinding(StrictModel):
+    asset_uri: str = Field(pattern=r"^(asset://[A-Za-z0-9_-]{1,180})?$")
+    revision: int
+
+
+class UnknownSubmission(ServiceFailure):
+    pass
+
+
+class ProductionStopped(Exception):
+    pass
+
+
+class Production:
+    def __init__(self, store: ProjectStore):
+        self.store = store
+        self.root = store.path / "productions"
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        self.active = set()
+        self.lock = Lock()
+        self.capacity = Semaphore(2)
+        with store.connect() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS productions (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                    signature TEXT NOT NULL, state TEXT NOT NULL, document TEXT NOT NULL,
+                    UNIQUE (project_id, signature)
+                );
+                CREATE TABLE IF NOT EXISTS media_keys (service TEXT PRIMARY KEY, cipher BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS production_stop_requests (
+                    run_id TEXT PRIMARY KEY REFERENCES productions(id) ON DELETE CASCADE
+                );
+            """)
+
+            conn.execute("CREATE TABLE IF NOT EXISTS media_profile(id INTEGER PRIMARY KEY,document TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS prior_production_plans(id TEXT PRIMARY KEY,document TEXT NOT NULL)")
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT document FROM productions").fetchall():
+                run=json.loads(row[0])
+                if run.get("pipeline"):
+                    agent=run.get("agent") or {}
+                    board=run.get("board") or {}
+                    if run["pipeline"]=="native_av":
+                        migrated=False
+                        prompts_updated=False
+                        can_rewrite=board.get("released") and production_restart.idle(run) and "assets" in agent
+                        gateway=can_rewrite and self.profile(conn).for_production(run).uses_seedance_asset_library()
+                        for ep in run["episodes"]:
+                            folder=self.root/run["id"]/ep["id"]
+                            dialogue=native_av.dialogue_by_job(ep) if can_rewrite and ep.get("jobs") else []
+                            for i,job in enumerate(ep.get("jobs",[])):
+                                if job.get("done") and not segment_versions.history(run,ep,job)["items"] and (folder/f"native-{i}.mp4").is_file():
+                                    segment_versions.archive(run,ep,job,folder,i,str(uuid4()))
+                                    migrated=True
+                                if job.get("prompt") and not job.get("submitting") and (not job.get("task") or job.get("done")):
+                                    target=run if can_rewrite else None
+                                    prompt=native_av.final_video_prompt(job["prompt"],target=target)
+                                    stale=bool(dialogue and job.get("prompt_format")!=native_av.VIDEO_PROMPT_FORMAT)
+                                    if stale:
+                                        try:
+                                            slot=native_av.prompt_slot(run["video_family"],job)
+                                            saved_edit=job.get("done") and slot in ep.get("prompt_edits",{})
+                                            images=board.get("images",{})
+                                            has_props=saved_edit and any(images.get(key,{}).get("kind")=="props"
+                                                                        for key in native_av.job_assets(run,ep,job))
+                                            if not saved_edit or has_props:
+                                                prompt,_=native_av.job_request(run,ep,folder,job,i,dialogue[i],preview=True,gateway=gateway)
+                                                job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+                                                migrated=True
+                                        except (ServiceFailure,KeyError,ValueError):
+                                            # Old records can be missing render inputs. Keep their saved history available.
+                                            pass
+                                    if prompt!=job["prompt"]:
+                                        job["prompt"]=prompt
+                                        prompts_updated=True
+                        if prompts_updated:board["revision"]=board.get("revision",0)+1
+                        if self.finish_saved_deliveries(run):migrated=True
+                        if migrated or prompts_updated:self.write(conn,run)
+                    if run["pipeline"]=="native_av" and board.get("released") and "video_confirmed" not in run:
+                        submitted=any(j.get("task") or j.get("submitting") or j.get("done")
+                                      for ep in run["episodes"] for j in ep.get("jobs",[]))
+                        run["video_confirmed"]=submitted
+                        if not submitted and run["state"]=="needs_services" and run.get("missing")==["video"]:
+                            run.update(state="queued",missing=[],note="正在准备分镜预览")
+                        self.write(conn,run)
+                    if director.can_adjust_reference(run) and agent.get("inventory_stage")!="episodes":
+                        linked=link_pending_candidates(agent)
+                        if linked:
+                            director.record(agent,f"已将 {linked} 条待定位记录自动关联到已有资产的原片证据。")
+                            board["revision"]+=1
+                            self.write(conn,run)
+                    if (run["pipeline"]=="native_av" and run["state"]=="needs_services" and run.get("missing")==["speech"]
+                            and agent.get("phase")=="planning" and agent.get("inventory_complete")
+                            and board.get("shared") and not board.get("released")):
+                        native_av.refresh_jobs(run)
+                        agent["phase"]="plan"
+                        board["revision"]+=1
+                        run.update(state="design",note="",missing=[])
+                        self.write(conn,run)
+                    continue
+                conn.execute("INSERT OR IGNORE INTO prior_production_plans VALUES (?,?)",(run["id"],row[0]))
+                board=run.get("board") or {}
+                unsubmitted=all(i.get("status") in {"pending","waiting_base"} and not i.get("submitting") and
+                                not i.get("image_task") for i in board.get("images",{}).values())
+                untouched=(unsubmitted and not board.get("released") and
+                           run["state"] in {"design","needs_model","needs_services"} and not
+                           any(c.get("done") or c.get("task") or c.get("submitting") for ep in run["episodes"] for c in ep.get("clips",[])))
+                if untouched:
+                    old=run.get("agent") or {}
+                    run.update(pipeline="native_av",video_family=self.profile(conn).video_family,
+                        state="needs_model",note="委托已保存，连接视觉模型后可开始整剧解析。",missing=[],
+                        board={"revision":board.get("revision",0)+1,"released":False,"images":{},"shared":True},
+                        agent=director.new_commission(True,old.get("brief","")))
+                    for ep in run["episodes"]:
+                        ep.pop("clips",None)
+                        ep["stage"]="queued"
+                    sig=self.signature(run["country"],run["locale"],run.setdefault("art_direction",ArtDirection().model_dump()),run["episodes"])
+                    conn.execute("UPDATE productions SET signature=? WHERE id=?",(sig,run["id"]))
+                else:
+                    run["pipeline"]="archived"
+                    if run["state"]!="completed":
+                        run.update(state="archived",note="此版本已归档，可为相同素材启动音画直出版本。")
+                self.write(conn,run)
+
+    @staticmethod
+    def signature(country,locale,direction,episodes):
+        value = ["native_av_v1",country,locale,direction,[ep["id"] for ep in episodes]]
+        return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+    def cipher(self):
+        path = self.store.path / "media.key"
+        if not path.exists():
+            with NamedTemporaryFile(dir=self.store.path) as temporary:
+                temporary.write(Fernet.generate_key())
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                try:
+                    os.link(temporary.name, path)
+                except FileExistsError:
+                    pass
+        return Fernet(path.read_bytes())
+
+    @cached_property
+    def settings_store(self):
+        if os.getenv("STUDIO_DATABASE_URL"):
+            return Store()
+        return LocalModels(self.store,self.cipher)
+
+    def settings(self):
+        return self.settings_store
+
+    def model_config(self, stage="default"):
+        try:
+            return self.settings().current_llm(stage)
+        except (NotFound,KeyError,ValueError) as exc:
+            raise ServiceFailure("请在模型连接页保存支持图片的视觉模型，再继续 Agent 分析。") from exc
+
+    @staticmethod
+    def storyboard_needs_preparation(run):
+        return (run.get("storyboard_format")!=native_av.STORYBOARD_FORMAT or
+                any(not ep.get("jobs") or native_av.dialogue_issues(ep) or
+                    any(source_shots.needs_reading(clip) for clip in ep.get("clips",[]))
+                    for ep in run["episodes"]))
+
+    def command(self,pid,rid,cmd):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run=self.read(conn,rid,pid)
+            board=run.get("board")
+            states={"confirm_storyboard":{"storyboard_review","review","cancelled"},
+                    "regenerate_episode":{"storyboard_review","review","final_review","completed","cancelled"},
+                    "accept_episode":{"storyboard_review","review"},
+                    "deliver":{"final_review"},"investigate":{"design"},
+                    "policy":{"failed","needs_model","needs_services","design","review","cancelled"},
+                    "omit_candidate":{"design","failed","needs_services","cancelled"},
+                    "reparse_candidates":{"design","failed","needs_services","cancelled"},
+                    "reparse_episodes":{"design","failed","needs_services","cancelled"},
+                    "annotate":{"design","failed","needs_services","cancelled"} if cmd.annotation and
+                    (cmd.annotation.replace_reference or cmd.annotation.pending_candidate) else {"design"}}
+            restarting=cmd.action in {"restart_inventory","restart_storyboard"}
+            allowed=production_restart.idle(run) if restarting or cmd.action in {"localize_character_names","read_source_shots"} else run["state"] in states.get(cmd.action,{"design"})
+            storyboard.require(board and board.get("shared") and allowed
+                               and cmd.revision==board["revision"],"任务已更新，请刷新")
+            storyboard.require(run.get("pipeline")=="native_av","旧版制作记录已归档")
+            agent=run.get("agent")
+            if cmd.action=="localize_character_names":
+                storyboard.require(can_localize_character_names(run) and not conn.execute(
+                    "SELECT 1 FROM production_stop_requests WHERE run_id=?",(rid,)).fetchone(),"请先完成当前分镜任务")
+                run["character_names_pending"]=dict(state=run["state"],note=run.get("note",""),missing=run.get("missing",[]))
+                run.pop("model_failure",None)
+                run.update(state="queued",note="正在统一本地化人名和台词。",missing=[])
+            elif restarting:
+                storyboard.require(not conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
+                    (rid,)).fetchone(),"请等待当前任务中止")
+                if cmd.action=="restart_inventory":
+                    selectable={ep["id"] for ep in run["episodes"] if ep.get("clips")}
+                    selected={str(eid) for eid in cmd.episode_ids}
+                    storyboard.require(agent and selected and selected<=selectable,"请选择当前版本已准备的原片")
+                    storyboard.require(cmd.reset_downstream or not (board["images"] or production_restart.has_storyboards(run)),
+                                       "请确认清空全剧已生成的资产图、分镜和视频")
+                    reuse=production_restart.reusable_scans(run)-selected
+                    production_restart.clear_inventory(run,{ep["id"] for ep in run["episodes"]}-reuse)
+                    agent=director.new_commission(agent["vision"],agent["brief"],agent.get("max_attempts",director.DEFAULT_ATTEMPTS))
+                    if reuse:
+                        agent.update(scan_mode="video",inventory_strategy="independent",inventory_stage="episodes")
+                    run["agent"]=agent
+                    run.update(state="queued",missing=[],note="正在重新解析原片并汇总全剧资产。")
+                else:
+                    storyboard.require(board["released"] and agent,"请先核准资产定稿")
+                    storyboard.require(cmd.reset_downstream,"请确认清空全剧分镜、提示词和视频版本")
+                    production_restart.clear_storyboards(run)
+                    native_av.refresh_jobs(run)
+                    agent["phase"]="production"
+                    run.update(state="queued",missing=[],note="正在重新读取原片镜头并编排分镜。")
+            elif cmd.action=="policy":
+                storyboard.require(agent,"请先创建制作委托")
+                agent["max_attempts"]=cmd.max_attempts
+                director.record(agent,f"自主核查上限已调整为每项 {cmd.max_attempts} 次。")
+            elif cmd.action=="read_source_shots":
+                storyboard.require(not video_work.manual(run) and not conn.execute(
+                    "SELECT 1 FROM production_stop_requests WHERE run_id=?",(rid,)).fetchone(),
+                    "请先完成当前制作任务")
+                storyboard.require(board["released"] and any(ep.get("clips") for ep in run["episodes"]),"请先核准资产定稿")
+                storyboard.require(self.storyboard_needs_preparation(run),"分镜和对白已就绪")
+                run["video_confirmed"]=False
+                run.update(state="queued",note="正在按原片读取动作和拍摄方式")
+            elif cmd.action in {"confirm_storyboard","regenerate_episode"}:
+                regenerate=cmd.action=="regenerate_episode"
+                storyboard.require(len(cmd.episode_ids)==1 if regenerate else len(cmd.episode_ids)<=1,
+                                   "请选择要重新生成的一集" if regenerate else "请选择一集，或明确生成全剧")
+                episode_id=str(cmd.episode_ids[0]) if cmd.episode_ids else None
+                scope=[ep for ep in run["episodes"] if not episode_id or ep["id"]==episode_id]
+                storyboard.require(scope,"找不到要生成的分集")
+                pending=scope if regenerate else [ep for ep in scope if ep["stage"]!="completed"]
+                storyboard.require(pending,"所选范围内的分集均已完成")
+                can_begin=(run["state"]=="storyboard_review" and not run.get("video_confirmed") or run["state"]=="review" or
+                           run["state"]=="cancelled" and run.get("video_confirmed"))
+                if regenerate:
+                    can_begin=segment_versions.can_manage_versions(run)
+                    storyboard.require(all(job.get("done") and not job.get("submitting")
+                                           and segment_versions.selected_take(run,scope[0],job)
+                                           for job in scope[0].get("jobs",[])),
+                                       "请先完成本集未生成的分段")
+                storyboard.require(board["released"] and can_begin and not video_work.manual(run)
+                    and all(ep.get("jobs") and all(j.get("prompt") for j in ep["jobs"]) and all(c.get("source_reading") for c in ep["clips"]) for ep in pending),
+                    "请先完成分镜准备并审阅提示词")
+                storyboard.require(run.get("storyboard_format")==native_av.STORYBOARD_FORMAT,"请先完成分镜准备")
+                storyboard.require(not any(native_av.dialogue_issues(ep) for ep in pending),
+                                   "请在分集交付核对未分配时间或未写入提示词的台词")
+                Production.require_generation_references(run,pending,regenerate=regenerate)
+                profile=self.profile(conn).for_production(run)
+                if any(job.get("task") and not job.get("done") for ep in pending for job in ep["jobs"]):
+                    try:
+                        profile=profile.for_video_task(run.get("video_profile"))
+                    except ServiceFailure as exc:
+                        raise HTTPException(409,str(exc)) from exc
+                storyboard.require(self.keys(conn).get(profile.video_service()) and profile.video_url() and profile.video_model(),"请先在制作模型中配置视频接口，再确认生成")
+                label=f"第 {scope[0]['position']} 集" if episode_id else "全剧"
+                if regenerate:
+                    ep=scope[0]
+                    for job in ep["jobs"]:
+                        for field in ("done","task","rework","segment_error"):
+                            job.pop(field,None)
+                    for clip in ep["clips"]:
+                        for field in ("done","approval","audit","attempts"):
+                            clip.pop(field,None)
+                    ep["stage"]="prepared"
+                    ep.pop("generation",None)
+                    agent["phase"]="production"
+                verb="重新生成" if regenerate else "生成"
+                run.update(video_confirmed=True,video_episode_id=episode_id,video_profile=profile.video_snapshot(),
+                           state="queued",note=f"正在准备{verb}{label}。",missing=[])
+                run.pop("video_rework_budget",None)
+                director.record(agent,f"{label}分镜已确认，开始按已审阅的分段{verb}视频。")
+            elif cmd.action=="accept_episode":
+                storyboard.require(len(cmd.episode_ids)==1,"请选择一集已生成的成片")
+                ep=next((e for e in run["episodes"] if e["id"]==str(cmd.episode_ids[0])),None)
+                storyboard.require(agent and not video_work.manual(run) and ep and ep["stage"]=="review"
+                    and (self.root/rid/ep["id"]/"final.mp4").is_file(),"该集成片尚未就绪")
+                ep["stage"]="completed"
+                run["video_confirmed"]=False
+                self.finish_episode_generation(run,ep)
+                if run["state"]=="completed":
+                    agent["phase"]="completed"
+                director.record(agent,f"已确认第 {ep['position']} 集成片。")
+            elif cmd.action=="deliver":
+                storyboard.require(agent and agent["phase"]=="delivery","整剧尚未进入最终确认")
+                run["state"]="completed"
+                agent["phase"]="completed"
+                director.record(agent,"整剧交付已获确认。")
+            elif cmd.action=="plan":
+                storyboard.require(not agent and not board["images"],"已有制作委托，请沿用本版本的计划和核查记录")
+                run["agent"]=director.new_commission(cmd.vision,cmd.brief,cmd.max_attempts)
+                run["state"]="queued"
+            elif cmd.action=="annotate":
+                storyboard.require(agent,"请先创建制作计划")
+                director.annotate(run,self.root/rid,cmd)
+                link_pending_candidates(agent)
+            elif cmd.action=="omit_candidate":
+                item=director.pending_video_asset(agent or {},cmd.candidate)
+                storyboard.require(director.can_adjust_reference(run) and item,"待定位资产已更新，请刷新")
+                item.update(resolved=True,disposition="omitted")
+                director.record(agent,f"已确认「{item['name']}」无需参与转绘。")
+            elif cmd.action=="analyze_background":
+                storyboard.require(agent and agent.get("inventory_complete") and any(not e.get("story_segments")
+                                   for e in run["episodes"]),"请先完成分集解析，或查看已有的剧情背景")
+                run["evidence_reparse"]=dict(mode="background",previous=dict(state=run["state"],note=run.get("note",""),missing=run.get("missing",[])))
+                run.pop("background_error",None)
+                run["state"]="queued"
+            elif cmd.action=="reparse_candidates":
+                storyboard.require(director.can_adjust_reference(run) and agent.get("inventory_stage")!="episodes"
+                                   and not run.get("evidence_reparse"),"当前任务无法重新解析待定位资产")
+                items=[a for a in agent.get("video_candidates",[]) if not a.get("resolved")]
+                storyboard.require(items,"当前没有待重新解析的资产")
+                run["evidence_reparse"]=dict(candidates=[a["candidate"] for a in items],
+                    positions={a["episode"]:0 for a in items},
+                    previous=dict(state=run["state"],note=run.get("note",""),missing=run.get("missing",[])))
+                run.pop("evidence_reparse_result",None)
+                run["state"]="queued"
+            elif cmd.action=="reparse_episodes":
+                storyboard.require(director.can_adjust_reference(run) and agent.get("inventory_complete")
+                                   and agent.get("inventory_stage")!="episodes" and not run.get("evidence_reparse"),
+                                   "请在音画制作开始前选择已解析的分集")
+                selectable={ep["id"] for ep in run["episodes"] if ep.get("clips")}
+                selected={str(eid) for eid in cmd.episode_ids}
+                storyboard.require(selected and selected<=selectable,"请选择当前版本可重新解析的分集")
+                run["evidence_reparse"]=dict(mode="episodes",id=str(uuid4()),
+                    positions={eid:0 for eid in selected},added=0,appearances=0,
+                    previous=dict(state=run["state"],note=run.get("note",""),missing=run.get("missing",[])))
+                run.pop("episode_reparse_result",None)
+                run["state"]="queued"
+            elif cmd.action=="execute" and agent and agent["phase"] in {"identities","art"}:
+                storyboard.require(not board["released"] and any(i["status"]=="pending" for i in board["images"].values()),
+                                   "当前没有待生成的定稿")
+                run["state"]="queued"
+            elif cmd.action=="resolve":
+                storyboard.require(agent and agent["phase"]=="plan" and cmd.issue is not None
+                    and cmd.issue<len(agent.get("issues",[])), "待核对项已变更")
+                issue=agent["issues"][cmd.issue]
+                storyboard.require(not issue.get("resolved"),"该项已核对")
+                catalog={a["candidate"]:a for a in agent["assets"]}
+                if issue.get("type")=="asset_merge":
+                    from .asset_merge import resolve_case
+                    storyboard.require(resolve_case(agent,issue,cmd.target,"人工确认"),"请选择待归并候选或分别保留")
+                    director.record(agent,"已处理跨集资产归并疑点。")
+                    if agent.get("look_recheck"):
+                        agent["phase"]="planning"
+                        run["state"]="queued"
+                else:
+                    storyboard.require(issue.get("type")!="missing_box" or cmd.target=="ignore",
+                                       "请先在原片上框选此资产")
+                    if cmd.new_look.strip():
+                        base=catalog.get(cmd.target)
+                        storyboard.require(base and base["kind"]=="characters" and not base.get("parent"),"请选择角色身份")
+                        key=str(uuid4())
+                        val=dict(base,candidate=key,parent=cmd.target,name=base["name"]+"／"+cmd.new_look.strip(),
+                            episode=issue["episode"],index=issue["index"],sample=issue["sample"],rect=issue.get("box",[0,0,1,1]),
+                            direction=cmd.new_look.strip(),reason="人工确认造型")
+                        agent["assets"].append(val)
+                        catalog[key]=val
+                    else:
+                        key=cmd.target
+                        storyboard.require(key=="ignore" or key in catalog,"请选择已登记资产或确认无需处理")
+                        if key!="ignore":
+                            storyboard.require(catalog[key]["kind"]!="characters" or catalog[key].get("parent"),"请选择该角色的具体造型")
+                    director.resolve_asset(agent,issue,catalog,key,"人工确认")
+            elif cmd.action=="investigate":
+                storyboard.require(agent and agent["phase"]=="plan" and any(
+                        not i.get("resolved") and len(i.get("attempts",[]))<cmd.max_attempts
+                        and (agent.get("scan_mode")!="video" or i.get("type")=="asset_merge")
+                        for i in agent.get("issues",[])),"没有剩余自主尝试次数的资产疑点")
+                agent.update(max_attempts=cmd.max_attempts,phase="planning")
+                run["state"]="queued"
+            elif cmd.action=="looks":
+                storyboard.require(agent and agent["phase"]=="identities" and not board["released"],"当前没有待生成的关联定稿")
+                images=board["images"]
+                selected={key for key in run.get("redraw_waiting_ids",[])
+                          if images.get(key,{}).get("status")=="waiting_base"}
+                waiting=[i for i in images.values() if i["status"]=="waiting_base" and (not selected or i["id"] in selected)]
+                eligible=[i for i in waiting if all(images.get(key,{}).get("status") in {"ready","approved"} for key in i["refs"])]
+                storyboard.require(eligible,"请先生成关联角色的基础形象")
+                for image in eligible:
+                    for key in image["refs"]:
+                        images[key]["status"]="approved"
+                    image["status"]="pending"
+                run["redraw_batch_ids"]=[i["id"] for i in eligible]
+                if run.get("redraw_waiting_ids"):
+                    remaining=[i["id"] for i in waiting if i["status"]=="waiting_base"]
+                    if remaining:
+                        run["redraw_waiting_ids"]=remaining
+                    else:
+                        run.pop("redraw_waiting_ids",None)
+                agent["phase"]="identities" if any(i["status"]=="waiting_base" for i in images.values()) else "art"
+                run["state"]="queued"
+                director.record(agent,f"已核准所需基础形象，已提交 {len(eligible)} 张关联定稿。")
+            elif cmd.action=="execute":
+                storyboard.require(agent and agent["phase"]=="plan" and agent["assets"] and not board["images"],
+                                   "请先确认有效的整剧计划")
+                storyboard.require(all(i.get("resolved") for i in agent.get("issues",[])),"请先处理归属不明的证据")
+                appearances=[o for o in agent["appearances"] if not o.get("ignored")]
+                used={}
+                for o in appearances:
+                    for field in ("identity","look"):
+                        if o[field]:
+                            used.setdefault(o[field],[]).append(o)
+                storyboard.require(used,"请至少确认一项出镜资产")
+                for a in agent["assets"]:
+                    if a["candidate"] not in used:
+                        continue
+                    key=a["candidate"]
+                    matches=used[key]
+                    source=next((o for o in matches if not o["uncertain"] and
+                                 (o["episode"],o["sample"])==(a["episode"],a["sample"])),None)
+                    if a.get("manual_reference") or agent.get("scan_mode")=="video":
+                        source=dict(episode=a["episode"],index=a["index"],sample=a["sample"],box=a["rect"])
+                    elif not source:
+                        source=next((o for o in matches if not o["uncertain"]),matches[0])
+                    board["images"][key]=storyboard.asset_task(a,source,"waiting_base" if a.get("parent") else "pending")
+                run["state"]="queued"
+                agent["phase"]="identities" if any(i.get("parent") for i in board["images"].values()) else "art"
+                director.record(agent,f"已建立 {len(board['images'])} 项资产定稿任务。")
+            else:
+                storyboard.require(agent and agent["phase"] in {"art","production"} and board["images"]
+                    and all(i["status"] in {"approved","ready"} for i in board["images"].values()),
+                    "定稿图尚未全部就绪")
+                storyboard.require(not any(item["kind"]=="characters" and not item.get("resolved")
+                    for item in agent.get("video_candidates",[])),
+                    "还有角色缺少已确认的原片证据，请先处理「待定位截图的资产」")
+                for item in board["images"].values():
+                    item["status"]="approved"
+                run["video_confirmed"]=False
+                storyboard.edit(run,storyboard.DesignEdit(action="release",revision=board["revision"]))
+                if any(ep["audio"] and "lines" not in ep for ep in run["episodes"]):
+                    run["dialogue_plan_pending"]=True
+                elif any(not ep.get("jobs") for ep in run["episodes"]):
+                    native_av.refresh_jobs(run)
+                agent["phase"]="production"
+                director.record(agent,"资产定稿已确认，准备台词和分镜提示词，完成后等待审阅。")
+            if cmd.action in {"resolve","execute"} or (cmd.action=="annotate" and not cmd.annotation.replace_reference):
+                native_av.refresh_jobs(run)
+            board["revision"]+=1
+            self.write(conn,run)
+        if run["state"]=="queued":
+            self.launch(rid,pid)
+        return self.public(run)
+
+    def keys(self,conn):
+        return {row["service"]:self.cipher().decrypt(row["cipher"]).decode() for row in
+                conn.execute("SELECT * FROM media_keys") if row["service"] in MEDIA_SERVICES}
+
+    @staticmethod
+    def profile(conn):
+        row=conn.execute("SELECT document FROM media_profile WHERE id=1").fetchone()
+        return MediaProfile.model_validate_json(row[0]) if row else MediaProfile()
+
+    def service_info(self):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            profile=self.profile(conn)
+            keys=self.keys(conn)
+        return dict(profile=profile.model_dump(exclude={"video_concurrency_limits"}),video_models=MODEL_OPTIONS,
+                    configured={k:bool(keys.get(k)) for k in MEDIA_SERVICES},
+                    video_concurrency=dict(default=DEFAULT_VIDEO_CONCURRENCY,max=MAX_VIDEO_CONCURRENCY,
+                        limits={family:profile.model_copy(update={"video_family":family}).concurrency_limit()
+                                for family in MODELS}))
+
+    def save_keys(self,edit,*,partial=False):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old=self.profile(conn)
+            excluded={name+"_key" for name in MEDIA_SERVICES}|{"video_concurrency_edit","video_concurrency_limits"}
+            fields=edit.model_dump(exclude=excluded,exclude_unset=partial)
+            profile=MediaProfile(**{**old.model_dump(),**fields}) if partial else MediaProfile(**fields)
+            profile.video_concurrency_limits=old.video_concurrency_limits
+            if requested:=edit.video_concurrency_edit:
+                video=profile.model_copy(update={"video_family":requested.family})
+                storyboard.require(video.video_url() and video.video_model(),"请填写视频接口和模型 ID 后设置并发数")
+                profile.video_concurrency_limits[video.concurrency_key()]=requested.limit
+            for name in MEDIA_SERVICES:
+                secret=getattr(edit,name+"_key")
+                value=secret.get_secret_value().strip() if secret else ""
+                if value:
+                    if not getattr(profile,name+"_base"):raise HTTPException(422,"请先填写该接口的 Base URL，再保存密钥")
+                    if not value.isascii() or any(ord(c)<33 or ord(c)>126 for c in value):
+                        raise HTTPException(422,"密钥格式不正确")
+                    conn.execute("INSERT OR REPLACE INTO media_keys VALUES (?,?)",(name,self.cipher().encrypt(value.encode())))
+                elif getattr(old,name+"_base")!=getattr(profile,name+"_base") or (
+                    name=="cos" and old.cos_secret_id!=profile.cos_secret_id
+                ):
+                    conn.execute("DELETE FROM media_keys WHERE service=?",(name,))
+            conn.execute("INSERT OR REPLACE INTO media_profile VALUES (1,?)",(profile.model_dump_json(),))
+
+    @staticmethod
+    def read(conn, run_id, project_id):
+        row = conn.execute("SELECT document FROM productions WHERE id=? AND project_id=?",
+                           (run_id, project_id)).fetchone()
+        if not row:
+            raise HTTPException(404, "找不到本项目的制作记录")
+        return json.loads(row[0])
+
+    @staticmethod
+    def video_services(profile,keys):
+        return MediaServices(profile,keys)
+
+    @staticmethod
+    def require_generation_references(run,episodes,*,regenerate=False):
+        images=run["board"]["images"]
+        for ep in episodes:
+            for job in ep.get("jobs",[]):
+                if not regenerate and (job.get("done") or job.get("task")):
+                    continue
+                error=native_av.reference_approval_error(images,native_av.job_assets(run,ep,job))
+                storyboard.require(not error,error)
+
+    @staticmethod
+    def write(conn, run):
+        conn.execute("UPDATE productions SET state=?, document=? WHERE id=?",
+                     (run["state"], json.dumps(run), run["id"]))
+
+    def save(self, run):
+        finished=run.pop("_finished_redraw",False)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row=conn.execute("SELECT json_extract(document,'$.segment_queue') FROM productions WHERE id=?",(run["id"],)).fetchone()
+            queue=json.loads(row[0]) if row and row[0] else []
+            stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(run["id"],)).fetchone())
+            if stopping and run["state"] in {"cancelled","uncertain"}:
+                queue.clear()
+            if queue and run["state"] in {"storyboard_review","review","final_review","completed"}:
+                run.update(segment_mode=True,segment_return_state=run["state"],state="queued",note="正在处理已排队的分段")
+            run["segment_queue"]=queue
+            if finished or run.get("image_redraw"):
+                # UI requests can append while the worker is waiting for the image provider.
+                row=conn.execute("SELECT json_extract(document,'$.redraw_queue') FROM productions WHERE id=?",
+                                 (run["id"],)).fetchone()
+                queue=json.loads(row[0]) if row and row[0] else []
+                if finished and queue:
+                    if stopping:
+                        for candidate in queue:
+                            run["board"]["images"][candidate["id"]]["redraw_status"]={"state":"cancelled"}
+                        queue.clear()
+                    else:
+                        storyboard.start_redraw(run,queue.pop(0))
+                run["redraw_queue"]=queue
+            self.write(conn, run)
+            if run["state"] not in {"queued","running"}:
+                conn.execute("DELETE FROM production_stop_requests WHERE run_id=?",(run["id"],))
+
+    def check_stop(self, run_id):
+        with self.store.connect() as conn:
+            if conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(run_id,)).fetchone():
+                raise ProductionStopped
+
+    def stop(self, project_id, run_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run=self.read(conn,run_id,project_id)
+            if run["state"]=="cancelled":
+                return self.public(run)
+            storyboard.require(run.get("pipeline")=="native_av" and run["state"] in {"queued","running"},
+                               "当前任务已结束，无需中止")
+            conn.execute("INSERT OR IGNORE INTO production_stop_requests VALUES (?)",(run_id,))
+        return self.public(run,stop_requested=True)
+
+    def start(self, project_id, commission=None):
+        commission=commission or director.Commission()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            project = self.store.require_project(conn, project_id)
+            episodes = [dict(row) for row in conn.execute(
+                "SELECT id, position, filename, extension FROM videos WHERE project_id=? ORDER BY position",
+                (project_id,))]
+            if not episodes or not project["country"] or not project["locale"]:
+                raise HTTPException(409, "请先上传分集并保存目标版本")
+            direction = ArtDirection.model_validate(project["market_directions"].get(
+                f"{project['country']}/{project['locale']}", {})).model_dump()
+            signature = self.signature(project["country"],project["locale"],direction,episodes)
+            old = conn.execute("SELECT document FROM productions WHERE project_id=? AND signature=?",
+                               (project_id, signature)).fetchone()
+            if old:
+                run=json.loads(old[0])
+                if not (commission and run["state"]=="design" and not run.get("agent")
+                        and run.get("board",{}).get("shared") and not run["board"]["images"]):
+                    return self.public(run)
+                run.update(state="queued",agent=director.new_commission(commission.vision,commission.brief,commission.max_attempts))
+                run["board"]["revision"]+=1
+                self.write(conn,run)
+            else:
+                run = dict(pipeline="native_av",video_family=self.profile(conn).video_family,id=str(uuid4()), project_id=project_id, title=project["title"],
+                           country=project["country"], locale=project["locale"], state="queued",
+                           art_direction=direction, board={"revision":0,"released":False,"images":{},"shared":True},
+                           episodes=[{**ep, "stage": "queued"} for ep in episodes])
+                if commission:
+                    run["agent"]=director.new_commission(commission.vision,commission.brief,commission.max_attempts)
+                conn.execute("INSERT INTO productions VALUES (?, ?, ?, ?, ?)",
+                             (run["id"], project_id, signature, "queued", json.dumps(run)))
+        self.launch(run["id"], project_id)
+        return self.public(run)
+
+    def resume(self, project_id, run_id, options):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self.read(conn, run_id, project_id)
+            if run.get("pipeline")!="native_av":raise HTTPException(409,"此版本已归档")
+            if run["state"] in {"queued", "running", "completed"}:
+                return self.public(run)
+            if run["state"]=="storyboard_review":
+                raise HTTPException(409,"请先审阅分镜并确认生成视频")
+            if run["state"] in {"review","design","final_review"}:
+                raise HTTPException(409, "请先完成分镜一致性复核")
+            if run["state"] == "unsupported":
+                raise HTTPException(409, "请保存支持配音的目标语言，然后开始新版本")
+            if run["state"] == "uncertain":
+                if bool(options.task_id) == bool(options.resubmit):
+                    raise HTTPException(409, "请填入已创建的视频任务 ID，或明确确认重新提交")
+                if video_work.manual(run):
+                    items=[segment_versions.locate(run,req["episode"],req["start"])[2]
+                           for req in video_work.requests(run) if req.get("status")=="uncertain" or not req.get("status")]
+                else:
+                    items = list(run.get("board", {}).get("images", {}).values()) + [c for ep in run["episodes"] for c in ep.get("clips", [])]
+                    items += [j for ep in run["episodes"] for j in ep.get("jobs",[])]
+                if run.get("image_redraw"):
+                    items.insert(0,run["image_redraw"]["item"])
+                clip = next(c for c in items if c.get("submitting"))
+                receipt = clip.pop("submitting")
+                if options.task_id and receipt=="image_task":raise HTTPException(409,"同步图片接口需要核对后重新提交")
+                if options.task_id:
+                    clip[receipt if receipt in ("image_task","guide_task") else "task"] = str(options.task_id)
+            if video_work.manual(run):
+                video_work.resume_manual(run)
+            elif video_work.bulk(run):
+                scope=run.get("video_episode_id")
+                pending=[ep for ep in run["episodes"] if ep["stage"] not in {"completed","review"}
+                         and (not scope or ep["id"]==scope)]
+                self.require_generation_references(run,pending)
+            run.update(state="queued", note="", missing=[])
+            self.write(conn, run)
+        self.launch(run_id, project_id)
+        return self.public(run)
+
+    def recover(self):
+        with self.store.connect() as conn:
+            rows = conn.execute("SELECT id, project_id FROM productions WHERE state IN ('running','queued')").fetchall()
+        for row in rows:
+            self.launch(*row)
+
+    def launch(self, run_id, project_id):
+        with self.lock:
+            if run_id in self.active:
+                return
+            self.active.add(run_id)
+        Thread(target=self.work, args=(run_id, project_id), daemon=True).start()
+
+    def work(self, run_id, project_id):
+        directory = self.root / run_id
+        owned = False
+        try:
+            directory.mkdir(exist_ok=True)
+            with (directory / "worker.lock").open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                owned = True
+                while True:
+                    with self.store.connect() as conn:
+                        run = self.read(conn, run_id, project_id)
+                    if run["state"] not in {"queued", "running"}:
+                        break
+                    token=run_scope.set(run_id)
+                    guard=run_guard.set(lambda:self.check_stop(run_id))
+                    try:
+                        video_batch=video_work.manual(run) or video_work.bulk(run)
+                        with nullcontext() if video_batch else self.capacity:
+                            self.execute(run,directory)
+                    finally:
+                        run_guard.reset(guard)
+                        run_scope.reset(token)
+        finally:
+            with self.lock:
+                self.active.discard(run_id)
+            # A resume can arrive just before the previous thread releases its slot.
+            with self.store.connect() as conn:
+                state = conn.execute("SELECT state FROM productions WHERE id=?", (run_id,)).fetchone()[0]
+            if owned and state == "queued":
+                self.launch(run_id, project_id)
+
+    @staticmethod
+    def finish_evidence_reparse(run,error=None):
+        task=run.pop("evidence_reparse")
+        agent=run["agent"]
+        finished_at=datetime.now(timezone.utc).isoformat()
+        if task.get("mode")=="background":
+            run["background_error"]=error
+            director.record(agent,"剧情背景补析中断" if error else "已从分集解析记录汇总剧情背景。")
+        elif task.get("mode")=="episodes":
+            positions=task["positions"]
+            titles=[ep["position"] for ep in run["episodes"] if ep["id"] in positions]
+            completed=sum(positions[ep["id"]]>=len(ep["clips"]) for ep in run["episodes"] if ep["id"] in positions)
+            run["episode_reparse_result"]=dict(episodes=titles,completed=completed,added=task["added"],
+                appearances=task["appearances"],error=error,finished_at=finished_at,
+                interrupted_episode=task.get("current_episode") if error else None,
+                failure_location=(run.get("model_failure") or {}).get("location") if error else None)
+            director.record(agent,f"分集重新解析{'中断' if error else '完成'}，已新增 {task['added']} 项资产。")
+        else:
+            located=sum(bool(a.get("resolved")) for a in agent["video_candidates"] if a["candidate"] in task["candidates"])
+            total=len(task["candidates"])
+            run["evidence_reparse_result"]=dict(located=located,total=total,error=error,finished_at=finished_at)
+            director.record(agent,f"待定位资产重新解析{'中断' if error else '完成'}，已定位 {located} / {total} 项。")
+        run.update(task["previous"])
+        run["board"]["revision"]+=1
+
+    def execute(self, run, directory):
+        run.update(state="running", note="", missing=[])
+        run.pop("model_failure",None)
+        run.pop("video_preparing_references",None)
+        try:
+            if video_work.manual(run):
+                video_work.render_requests(self,run,directory)
+                return
+            check_run_active()
+            self.save(run)
+            if run.get("pipeline")!="native_av":raise ServiceFailure("此任务已归档")
+            if run.get("evidence_reparse"):
+                from . import episode_rescan, pending_scan
+                if run["evidence_reparse"].get("mode")=="background":
+                    story_context.backfill(self,run,self.model_config("assets"),director.ask)
+                    check_run_active()
+                    self.finish_evidence_reparse(run)
+                    self.save(run)
+                    return
+                worker=episode_rescan if run["evidence_reparse"].get("mode")=="episodes" else pending_scan
+                worker.reparse(self,run,directory,self.model_config("assets"),director.ask)
+                check_run_active()
+                self.finish_evidence_reparse(run)
+                self.save(run)
+                return
+            with self.store.connect() as conn:
+                conn.execute("BEGIN")
+                current=self.profile(conn)
+                keys=self.keys(conn)
+            profile=current.for_production(run)
+            if naming:=run.get("character_names_pending"):
+                changed=native_av.localize_prepared_dialogue(self,run,directory,self.model_config(),director.ask,
+                    gateway=profile.uses_seedance_asset_library())
+                run.update(naming)
+                run["character_names_applied"]=True
+                run.pop("character_names_pending",None)
+                director.record(run["agent"],f"已统一本地化人名，更新 {changed} 句台词并复核时长。")
+                self.save(run)
+                return
+            if redraw := run.get("image_redraw"):
+                key="ark" if profile.image_provider=="seedream" else "openai"
+                if not keys.get(key) or not profile.image_model():
+                    raise native_av.MissingServices("image")
+                prepare_asset_designs(self,run,directory,[redraw["item"]])
+                storyboard.generate(self,run,directory,MediaServices(profile,keys),redraw["item"])
+                storyboard.finish_redraw(run)
+                check_run_active()
+                self.save(run)
+                return
+            board=run["board"]
+            if run["agent"]["phase"]=="planning" and self.settings().public_llm() is None:
+                run.update(state="needs_model",note="已保存制作委托，连接视觉模型后可继续解析。")
+                self.save(run)
+                return
+            for episode in run["episodes"]:
+                check_run_active()
+                if "clips" in episode:continue
+                episode["stage"]="preparing"
+                self.save(run)
+                folder=directory/episode["id"]
+                folder.mkdir(exist_ok=True)
+                source=self.store.path/"videos"/run["project_id"]/(episode["id"]+episode["extension"])
+                episode.update(media.prepare(source,folder),stage="prepared")
+                for i,c in enumerate(episode["clips"]):
+                    media.save_reference(folder/"source.mp4",folder/f"source-{i}.jpg",c["frames"],
+                                         (c["start"]+c["frames"]//2)/media.FPS)
+                self.save(run)
+            if not board["released"]:
+                if run["agent"]["phase"]=="planning":
+                    director.plan(self,run,directory)
+                    native_av.refresh_jobs(run)
+                    run["agent"]["phase"]="plan"
+                pending=[item for item in board["images"].values() if item["status"]=="pending"]
+                if "redraw_batch_ids" in run:
+                    selected=set(run["redraw_batch_ids"])
+                    pending=[item for item in pending if item["id"] in selected]
+                if pending:
+                    run.pop("image_failure",None)
+                    image_provider=run.get("image_profile",{}).get("image_provider",profile.image_provider)
+                    key="ark" if image_provider=="seedream" else "openai"
+                    if run.get("image_profile"):
+                        if getattr(current,key+"_base")!=run["image_profile"][key+"_base"]:
+                            raise ServiceFailure("请恢复此版本定稿时使用的图片接口地址")
+                        profile=profile.model_copy(update=run["image_profile"])
+                    if not keys.get(key) or not profile.image_model():raise native_av.MissingServices("image")
+                    run["image_profile"]={k:getattr(profile,k) for k in ("image_provider",key+"_base",
+                        "seedream_model" if key=="ark" else "gpt_image_model")}
+                    self.save(run)
+                    prepare_asset_designs(self,run,directory,[item for item in pending if not is_photo(item)])
+                    for item in sorted(pending,key=is_photo):
+                        check_run_active()
+                        if item["status"]!="pending":
+                            continue
+                        if is_photo(item):
+                            prepare_asset_designs(self,run,directory,[item])
+                        storyboard.generate(self,run,directory,MediaServices(profile,keys),item)
+                        if item["status"]=="waiting_base" and "redraw_batch_ids" in run:
+                            waiting=run.setdefault("redraw_waiting_ids",[])
+                            if item["id"] not in waiting:
+                                waiting.append(item["id"])
+                        self.save(run)
+                    check_run_active()
+                run.pop("redraw_batch_ids",None)
+                run["state"]="design"
+                self.save(run)
+                return
+            if run.get("dialogue_plan_pending"):
+                native_av.prepare_dialogue(self,run,directory,MediaServices(profile,keys),self.model_config(),director.ask)
+                native_av.refresh_jobs(run)
+                run.pop("dialogue_plan_pending")
+                self.save(run)
+            if not run.get("video_confirmed"):
+                character_names.prepare(self,run,self.model_config(),director.ask)
+                if all(not ep["audio"] for ep in run["episodes"]):
+                    run["character_names_applied"]=True
+                source_shots.prepare(self,run,directory,self.model_config("storyboard"),director.ask)
+                if production_restart.has_video_results(run):
+                    native_av.refresh_jobs(run,{ep["id"] for ep in run["episodes"] if not ep.get("jobs")})
+                elif any(
+                    "confirmed_asset_ids" in clip for ep in run["episodes"] for clip in ep["clips"]
+                ):
+                    native_av.refresh_jobs(run)
+                native_av.prepare_storyboard(run,directory,gateway=profile.uses_seedance_asset_library())
+                self.save(run)
+                return
+            profile=profile.for_video_task(run.get("video_profile"))
+            if not keys.get(profile.video_service()) or not profile.video_url() or not profile.video_model():
+                raise native_av.MissingServices("video")
+            run["video_profile"]=profile.video_snapshot()
+            self.save(run)
+            episode_id=run.get("video_episode_id")
+            scope=[ep for ep in run["episodes"] if not episode_id or ep["id"]==episode_id]
+            services=self.video_services(profile,keys)
+            video_work.render_scope(self,run,directory,scope,services)
+            for ep in scope:
+                check_run_active()
+                if ep["stage"]=="review" and self.assembled_episode(run,ep):
+                    ep["stage"]="completed"
+                elif ep["stage"]!="completed":
+                    native_av.render(self,run,ep,directory/ep["id"],services)
+            self.finish_episode_generation(run,scope[0] if episode_id else None)
+        except ProductionStopped:
+            items=list((run.get("board") or {}).get("images",{}).values())
+            items.extend(job for ep in run["episodes"] for job in ep.get("jobs",[]))
+            items.extend(clip for ep in run["episodes"] for clip in ep.get("clips",[]))
+            if redraw := run.get("image_redraw"):
+                items.append(redraw["item"])
+            if any(item.get("submitting") for item in items):
+                run.update(state="uncertain",note="已停止后续制作，请核对正在提交的任务。",missing=[])
+            else:
+                if run.get("evidence_reparse"):
+                    self.finish_evidence_reparse(run,error="已中止重新解析。")
+                if run.get("image_redraw"):
+                    storyboard.finish_redraw(run,error="本次重新转绘已中止。",cancelled=True)
+                run.update(state="cancelled",note="制作已中止，已保存的进度可以继续。",missing=[])
+        except native_av.MissingServices as exc:
+            run.update(state="needs_services",missing=exc.names,note=str(exc))
+        except UnknownSubmission as exc:
+            run.update(state="uncertain", note=str(exc))
+        except ModelFailure as exc:
+            run.update(state="failed",note=str(exc),model_failure=exc.diagnostic)
+        except ImageRejected as exc:
+            if run.get("image_redraw"):
+                storyboard.finish_redraw(run,error=str(exc),failure=exc.diagnostic)
+            else:
+                run.update(state="failed",note=str(exc),image_failure=exc.diagnostic)
+        except (ServiceFailure, ValueError) as exc:
+            run.update(state="failed", note=str(exc) if isinstance(exc, ServiceFailure) or
+                       type(exc) is ValueError and str(exc) in media.PUBLIC_ERRORS else "供应商返回的数据无法读取，请重试。")
+        except (OSError, subprocess.SubprocessError, httpx.HTTPError) as exc:
+            message = ("网络连接中断，继续制作会从已保存的任务恢复。" if isinstance(exc, httpx.HTTPError)
+                       else "本机视频读写或编码失败，请检查素材和可用磁盘空间后重试。")
+            run.update(state="failed", note=message)
+        except Exception:
+            logging.exception("Production %s interrupted", run["id"])
+            run.update(state="failed", note="制作中断，已保存进度，可从此处重试。")
+        if run.get("image_redraw") and run["state"]!="uncertain":
+            storyboard.finish_redraw(run, error=run["note"])
+        if run.get("evidence_reparse"):
+            self.finish_evidence_reparse(run,error=run["note"])
+        self.save(run)
+
+    def submit_once(self, run, clip, field, submit, *, save=None):
+        save=save or self.save
+        check_run_active()
+        clip["submitting"] = field
+        save(run)
+        try:
+            clip[field] = submit()
+        except (Rejected, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            clip.pop("submitting")
+            raise
+        except Exception as exc:
+            raise UnknownSubmission("供应商未确认受理，请核对控制台的图像或视频任务后继续。") from exc
+        clip.pop("submitting")
+        save(run)
+
+    def assembled_episode(self,run,episode):
+        return (episode.get("generation") and episode.get("jobs") and
+                all(job.get("done") for job in episode["jobs"]) and
+                (self.root/run["id"]/episode["id"]/"final.mp4").is_file())
+
+    def finish_saved_deliveries(self,run):
+        if run["state"] not in {"review","final_review","storyboard_review","cancelled"} or video_work.manual(run):
+            return False
+        finished=[]
+        for episode in run["episodes"]:
+            if episode["stage"]=="review" and self.assembled_episode(run,episode):
+                episode["stage"]="completed"
+                finished.append(episode)
+        scope=run.get("video_episode_id")
+        completed_scope=(any(ep["id"]==scope for ep in finished) if scope
+                         else all(ep["stage"]=="completed" for ep in run["episodes"]))
+        if run["state"]=="final_review" or finished and (run["state"]!="cancelled" or completed_scope):
+            self.finish_episode_generation(run,next((ep for ep in finished if ep["id"]==scope),None))
+        return bool(finished) or run["state"]=="completed"
+
+    @staticmethod
+    def finish_episode_generation(run,episode=None):
+        run.pop("video_episode_id",None)
+        run.pop("video_rework_budget",None)
+        complete=all(ep["stage"]=="completed" for ep in run["episodes"])
+        note="整剧已完成。" if complete else f"第 {episode['position']} 集已完成。" if episode else "成片已保存，可继续生成剩余分集。"
+        run.update(state="completed" if complete else "storyboard_review",video_confirmed=False,note=note)
+        if complete and run.get("agent"):
+            run["agent"]["phase"]="completed"
+
+    def review(self, pid, rid, eid, index, decision):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self.read(conn, rid, pid)
+            ep = next((e for e in run["episodes"] if e["id"] == eid), None)
+            if not ep or not 0 <= index < len(ep.get("clips", [])):
+                raise HTTPException(404, "找不到该片段")
+            final_fix=(segment_versions.can_manage_versions(run) and ep["stage"]=="completed" and decision.decision=="rework")
+            if ((not final_fix and (run["state"] != "review" or ep["stage"] != "review"))
+                    or ep["generation"] != str(decision.generation)):
+                raise HTTPException(409, "审核版本已变更，请刷新")
+            clip = ep["clips"][index]
+            if clip.get("approval") and not final_fix:
+                raise HTTPException(409, "此片段已核准")
+            folder = self.root / rid / eid
+            if decision.decision == "rework":
+                ref = decision.reference
+                clip.pop("reference_request", None)
+                clip.pop("guide_task", None)
+                if ref:
+                    origin = next((e for e in run["episodes"] if e["id"] == str(ref.episode_id)), None)
+                    if not origin or ref.shot >= len(origin.get("clips", [])):
+                        raise HTTPException(422, "找不到定稿片段")
+                    source = origin["clips"][ref.shot]
+                    if (ref.name not in (source.get("approval") or {}).get(ref.kind, [])
+                            or not source["start"] <= ref.time * media.FPS < source["start"] + source["frames"]):
+                        raise HTTPException(409, "请选择已核准资产所在片段内的参考帧")
+                    token = str(uuid4())
+                    media.save_reference(folder.parent / origin["id"] / "final.mp4",
+                                         folder / (token + ".jpg"), 1, segment_versions.source_time_in_output(run,origin,ref.time))
+                    clip["reference_request"] = {"id":token,"label":ref.kind + " " + ref.name}
+                run["agent"]["phase"]="production"
+                if ref:clip["repair_reference"]=clip.pop("reference_request")
+                director.rework_shot(ep,index,decision.correction)
+                run.update(state="queued",video_confirmed=True,video_episode_id=eid)
+            else:
+                clip["approval"] = decision.assets.model_dump()
+                if all(c.get("approval") for c in ep["clips"]):
+                    # Only approved episodes contribute visual anchors for later episodes.
+                    for n, accepted in enumerate(ep["clips"]):
+                        if digest := accepted.get("frame_digest"):
+                            dest = folder.parent / "references" / (digest + ".jpg")
+                            if not dest.exists():
+                                media.save_reference(folder / f"out-{n}.mp4", dest, accepted["frames"])
+                    ep["stage"] = "completed"
+                    if run.get("video_episode_id"):
+                        self.finish_episode_generation(run,ep)
+                    else:
+                        run["state"] = ("completed" if all(e["stage"] == "completed" for e in run["episodes"])
+                                        else "queued")
+            self.write(conn, run)
+        if run["state"] == "queued":
+            self.launch(rid, pid)
+        return self.public(run)
+
+    @staticmethod
+    def inventory_preview(run):
+        agent=run.get("agent") or {}
+        provisional=agent.get("inventory_stage")=="episodes"
+        inventories=([ep.get("scan_inventory",{}) for ep in run["episodes"]] if provisional else [agent])
+        previews=[]
+        unlocated={}
+        video_candidates={}
+        known=set()
+        for inv in inventories:
+            sightings=director.visual_inventory.appearance_index(inv)
+            for asset in inv.get("assets",[]):
+                asset_sightings=sightings.get(asset["candidate"],[])
+                known.update((a["episode"],asset["kind"],asset["name"]) for a in asset_sightings)
+                if provisional:
+                    previews.append(dict(asset,sightings=asset_sightings))
+            for case in inv.get("issues",[]):
+                if case.get("type")=="missing_box" and not case.get("resolved"):
+                    key=(case["episode"],case["asset_kind"],case["asset_name"])
+                    unlocated[key]=dict(candidate="/".join(key),episode=case["episode"],index=case["index"],
+                                        sample=case["sample"],kind=case["asset_kind"],name=case["asset_name"])
+            for item in inv.get("video_candidates",[]):
+                if item.get("resolved"):
+                    continue
+                video_candidates[item["candidate"]]=item
+        return previews,[item for key,item in unlocated.items() if key not in known]+list(video_candidates.values())
+
+
+    @staticmethod
+    def image_failure(run):
+        if run["state"]!="failed":
+            return None
+        if run.get("image_failure"):
+            return run["image_failure"]
+        rejected=re.match(r"^(gpt-image|seedream) 拒绝请求（HTTP (\d{3})）",run.get("note") or "")
+        if rejected:
+            provider,status=rejected.groups()
+            profile=run.get("image_profile") or {}
+            item=next((i for i in (run.get("board") or {}).get("images",{}).values() if i["status"]=="pending"),{})
+            return dict(provider=provider,http_status=int(status),legacy=True,asset_id=item.get("id"),
+                asset_name=item.get("name"),model=profile.get("gpt_image_model" if provider=="gpt-image" else "seedream_model"))
+        return None
+
+    def public(self,run,*,stop_requested=False,profile=None):
+        result = {k: run.get(k) for k in ("id", "country", "locale", "state", "note", "missing", "art_direction","video_family","pipeline",
+                                         "video_episode_id","video_confirmed")}
+        result["redraw_batch_ids"]=run.get("redraw_batch_ids",[])
+        result["can_manage_video_versions"]=not stop_requested and segment_versions.can_manage_versions(run)
+        saved_names=run.get("character_names",{})
+        result["character_names"]={role["candidate"]:saved_names[role["candidate"]]["name"]
+                                   for role in character_names.roles(run) if role["candidate"] in saved_names}
+        result["character_names_pending"]=bool(run.get("character_names_pending"))
+        result["can_localize_character_names"]=not stop_requested and can_localize_character_names(run)
+        if run.get("pipeline")=="native_av":
+            board=run["board"]
+            idle=production_restart.idle(run) and not stop_requested
+            result["restart_options"]=dict(
+                inventory=bool(idle and run.get("agent") and any(ep.get("clips") for ep in run["episodes"])),
+                storyboard=bool(idle and board.get("released")),
+                prepare_storyboard=bool(idle and board.get("released") and not video_work.manual(run)
+                                        and self.storyboard_needs_preparation(run)),
+                redraw=bool(idle and board.get("images") and not video_work.manual(run)),
+                reset_inventory=bool(board.get("images") or production_restart.has_storyboards(run)),
+                reset_redraw=production_restart.has_storyboards(run),
+                reusable_scans=sorted(production_restart.reusable_scans(run)),
+            )
+        result["redraw_waiting_ids"]=run.get("redraw_waiting_ids",[])
+        result["dialogue_plan_pending"]=bool(run.get("dialogue_plan_pending"))
+        segment_fields=("episode","start","id")
+        result["video_generation_active"]=run["state"] in {"running","queued"} and (
+            video_work.manual(run) or video_work.bulk(run))
+        result["video_preparing_references"]=run.get("video_preparing_references") if result["video_generation_active"] else None
+        result["segment_mode"]=video_work.manual(run)
+        result["segment_requests"]=[{**{k:req[k] for k in segment_fields},"status":req.get("status","waiting")}
+                                    for req in video_work.requests(run)]
+        result["segment_request"]=next(iter(result["segment_requests"]),None)
+        result["segment_queue"]=[{k:req[k] for k in segment_fields} for req in run.get("segment_queue",[])]
+        if run.get("pipeline")=="native_av":
+            if profile is None:
+                with self.store.connect() as conn:profile=self.profile(conn)
+            video=profile.for_production(run)
+            result["resolution_options"]=video.resolution_options()
+            result["generation_resolution"]=video.generation_resolution
+        result["video_models"]=MODEL_OPTIONS
+        result["storyboard_current"]=run.get("storyboard_format")==native_av.STORYBOARD_FORMAT
+        result["source_shots_read"]=sum(bool(c.get("source_reading")) for ep in run["episodes"] for c in ep.get("clips",[]))
+        result["dialogue_ready"]=all(ep.get("audio") is False or "lines" in ep for ep in run["episodes"])
+        result["stop_requested"]=stop_requested
+        result["image_failure"]=Production.image_failure(run)
+        if run["state"]=="failed":
+            if run.get("model_failure"):
+                result["model_failure"]=run["model_failure"]
+            elif run.get("note")=="视觉模型未完成分析，请检查模型连接与图像输入支持后继续。":
+                failure=dict(title="历史视觉请求失败",detail="旧版本未保存接口错误明细。",
+                             hint="可以先测试视觉连接，或继续制作以从已保存的位置重试。")
+                agent=run.get("agent") or {}
+                if agent.get("phase")=="planning" and not agent.get("inventory_complete") and agent.get("sample_count"):
+                    processed=agent["processed"]
+                    verify=processed>=agent["first_count"]
+                    start=processed-agent["first_count"] if verify else processed
+                    inventory=director.visual_inventory
+                    batch=inventory.schedule(run,verify=verify)[start:start+inventory.BATCH_SIZE]
+                    if batch:
+                        failure.update(stage="全剧资产解析",location=inventory.batch_location(run,batch,processed,verify))
+                result["model_failure"]=failure
+        result["board"] = storyboard.public(run.get("board"))
+        if redraw := run.get("image_redraw"):
+            result["redrawing_image"]=redraw["item"]["id"]
+        result["queued_redraw_ids"]=[item["id"] for item in run.get("redraw_queue",[])]
+        result["image_redraw_status"]=storyboard.redraw_status(run,stop_requested=stop_requested)
+        reparse=run.get("evidence_reparse") or {}
+        result["reparsing_episodes"]=reparse.get("mode")=="episodes"
+        result["story_summary"]=story_context.summary(run["episodes"])
+        result["background_episodes"]=sum(bool(e.get("story_segments")) for e in run["episodes"])
+        result["analyzing_background"]=reparse.get("mode")=="background"
+        result["background_error"]=run.get("background_error")
+        result["reparsing_evidence"]=bool(reparse) and not result["reparsing_episodes"] and not result["analyzing_background"]
+        result["evidence_reparse_result"]=run.get("evidence_reparse_result")
+        result["episode_reparse_result"]=run.get("episode_reparse_result")
+        agent=run.get("agent")
+        result["agent"]=None
+        if agent:
+            result["agent"]={k:v for k,v in agent.items() if k not in {"decisions","appearances","assets","staging","verification_frames","asset_merge_order","asset_aliases","look_recheck","video_candidates"}}
+            if agent.get("inventory_strategy")=="independent":
+                from .asset_merge import case_targets
+                result["agent"]["merged_assets"]=len(agent.get("asset_aliases",{}))
+                result["agent"]["merge_total"]=len(agent.get("asset_merge_order",[]))
+                issues=[]
+                for case in agent.get("issues",[]):
+                    if case.get("type")=="asset_merge" and not case.get("resolved"):
+                        source,targets=case_targets(agent,case)
+                        case=dict(case,asset=source,candidates=targets)
+                    issues.append(case)
+                result["agent"]["issues"]=issues
+            sightings=director.visual_inventory.appearance_index(agent)
+            result["agent"]["assets"]=[dict(a,sightings=sightings.get(a["candidate"],[])) for a in agent["assets"]]
+        result["agent_preview"],result["pending_asset_evidence"]=Production.inventory_preview(run)
+        result["episodes"] = []
+        gateway=bool(run.get("pipeline")=="native_av" and video.uses_seedance_asset_library())
+        for ep in run["episodes"]:
+            item = {k: ep.get(k) for k in ("id", "position", "filename", "stage", "audio", "generation",
+                                          "scanned_shots", "scan_complete", "width", "height")}
+            dialogue=native_av.dialogue_by_job(ep,include_source=True,locale=run.get("locale"),
+                                               family=run.get("video_family")) if ep.get("jobs") else []
+            details=(native_av.dialogue_issue_details(ep,dialogue)
+                     if ep.get("jobs") and run["state"] in {"storyboard_review","review","cancelled","final_review","completed"} else [])
+            item["dialogue_issue_details"]=details
+            item["dialogue_issues"]=[issue["message"] for issue in details]
+            item["source_shots_read"]=sum(bool(c.get("source_reading")) for c in ep.get("clips",[]))
+            images=(run.get("board") or {}).get("images",{})
+            requested={(req["episode"],req["start"]):req.get("status","waiting") for req in video_work.requests(run)}
+            queued={(req["episode"],req["start"]) for req in run.get("segment_queue",[])}
+            def video_status(job):
+                key=(ep["id"],job["start"])
+                if key in requested:
+                    return requested[key]
+                if key in queued:
+                    return "waiting"
+                if video_work.bulk_includes(run,ep,job):
+                    return job.get("generation_phase") or "waiting"
+                return None
+            def shot_details(job,lines):
+                slot=native_av.prompt_slot(run["video_family"],job)
+                full_timing=job.get("prompt_format")==native_av.VIDEO_PROMPT_FORMAT and slot not in ep.get("prompt_edits",{})
+                plan=native_av.output_timing(job,lines,run.get("locale"),full_timing=full_timing)
+                shots=source_shots.timeline(ep,plan)
+                for shot in shots:
+                    index=shot["shot"]-1
+                    section_assets=shot.get("section_assets")
+                    keys=native_av.job_shot_assets(run,ep,job,index,section_assets)
+                    shot["asset_ids"]=[key for key in keys if key in images and images[key].get("name")]
+                    shot["assets"]=[native_av.video_asset_name(images[key]) for key in shot["asset_ids"]]
+                    source_assets=native_av.shot_asset_ids(ep["clips"][index],job) if section_assets is None else section_assets
+                    shot["source_asset_ids"]=[key for key in source_assets
+                                              if key in images and images[key].get("name")]
+                    slot=native_av.prompt_slot(run["video_family"],job)
+                    if str(shot["shot"]-1) in ep.get("shot_reference_edits",{}).get(slot,{}):
+                        shot["binding"]="manual"
+                return shots
+            def references(job,index):
+                if not job.get("prompt") or not all(images.get(key,{}).get("status")=="approved"
+                                                   for key in native_av.job_assets(run,ep,job)):
+                    return []
+                try:
+                    return native_av.reference_entries(run,ep,self.root/run["id"]/ep["id"],job,index,gateway=gateway)
+                except ServiceFailure:
+                    return []
+            item["jobs"]=[dict(**{k:j[k] for k in ("start","frames","duration","shots")},prompt=j.get("prompt"),
+                               needs_video_generation=not j.get("done"),video_task_submitted=bool(j.get("task") and not j.get("done")),
+                               asset_ids=native_av.job_assets(run,ep,j),reference_images=references(j,i),
+                               can_edit_references=bool(not stop_requested and can_edit_segment(run,j)),
+                               video_status=video_status(j),
+                               video_assets=native_av.video_assets(run,ep,j),
+                               prompt_edited=native_av.prompt_slot(run["video_family"],j) in ep.get("prompt_edits",{}),
+                               versions=segment_versions.history(run,ep,j),segment_error=j.get("segment_error"),source_shots=shot_details(j,lines),dialogue=lines)
+                          for i,(j,lines) in enumerate(zip(ep.get("jobs",[]),dialogue))]
+            item["clips"] = [{"start": c["start"] / media.FPS, "end": (c["start"] + c["frames"]) / media.FPS,
+                              "video_jobs": sum(j["shots"][0]==n for j in ep.get("jobs",[])),
+                              "attempts": c.get("attempts",[]), "audit": c.get("audit"), "keyframe": c.get("keyframe"), "approval": c.get("approval"), "correction": c.get("correction"), "done": bool(c.get("done")), "uncertain": bool(c.get("submitting"))}
+                             for n,c in enumerate(ep.get("clips", []))]
+            result["episodes"].append(item)
+        return result
+
+
+def production_router(store,manager=None):
+    manager = manager or Production(store)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        manager.recover()
+        yield
+
+    router = APIRouter(prefix="/api", lifespan=lifespan)
+
+    @router.get("/production/services")
+    def services():
+        return manager.service_info()
+
+    @router.put("/production/services")
+    def save_services(edit: MediaEdit):
+        manager.save_keys(edit)
+        return services()
+
+    @router.patch("/production/services")
+    def update_services(edit: MediaEdit):
+        manager.save_keys(edit,partial=True)
+        return services()
+
+    path = "/projects/{project_id}/productions"
+
+    @router.get(path)
+    def list_runs(project_id: UUID):
+        with store.connect() as conn:
+            store.require_project(conn, str(project_id))
+            rows=conn.execute("""SELECT p.document,EXISTS(
+                SELECT 1 FROM production_stop_requests s WHERE s.run_id=p.id)
+                FROM productions p WHERE p.project_id=? ORDER BY p.rowid DESC""",(str(project_id),))
+            profile=manager.profile(conn)
+            return [manager.public(json.loads(document),stop_requested=bool(stopping),profile=profile) for document,stopping in rows]
+
+    @router.post(path, status_code=202)
+    def start(project_id: UUID, commission: director.Commission | None=None):
+        return manager.start(str(project_id),commission)
+
+    @router.post(path + "/{run_id}/resume", status_code=202)
+    def resume(project_id: UUID, run_id: UUID, options: Resume):
+        return manager.resume(str(project_id), str(run_id), options)
+
+    @router.post(path + "/{run_id}/cancel", status_code=202)
+    def stop(project_id: UUID, run_id: UUID):
+        return manager.stop(str(project_id),str(run_id))
+
+    @router.post(path + "/{run_id}/agent")
+    def agent_command(project_id:UUID,run_id:UUID,command:director.AgentCommand):
+        return manager.command(str(project_id),str(run_id),command)
+
+    @router.post(path + "/{run_id}/video-resolution")
+    def video_resolution(project_id:UUID,run_id:UUID,body:ResolutionEdit):
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run=manager.read(conn,str(run_id),str(project_id))
+            storyboard.require(run.get("pipeline")=="native_av" and run["board"]["revision"]==body.revision
+                and run["state"] in {"design","needs_model","needs_services","storyboard_review","review","final_review","completed"}
+                and not video_work.manual(run),"任务进行中或分镜已更新，请刷新后重试")
+            profile=manager.profile(conn).for_production(run)
+            if body.resolution not in profile.resolution_options():raise HTTPException(422,"当前视频模型不支持该分辨率")
+            run.setdefault("video_resolutions",{})[run["video_family"]]=body.resolution
+            run["board"]["revision"]+=1
+            manager.write(conn,run)
+        return manager.public(run)
+
+    @router.post(path + "/{run_id}/video-model")
+    def video_model(project_id:UUID,run_id:UUID,body:VideoSelection):
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run=manager.read(conn,str(run_id),str(project_id))
+            review=run["state"]=="storyboard_review" and not run.get("video_confirmed")
+            before_release=run["state"] in {"needs_model","design","needs_services","failed"} and not run["board"]["released"]
+            storyboard.require(run.get("pipeline")=="native_av" and (before_release or review)
+                and run["board"]["revision"]==body.revision,"本次制作已更新或已进入生成")
+            if run["video_family"]==body.family:
+                return manager.public(run)
+            run["video_family"]=body.family
+            if run["agent"]["phase"] not in {"planning"}:native_av.refresh_jobs(run)
+            if review:
+                profile=manager.profile(conn).for_production(run)
+                native_av.prepare_storyboard(run,manager.root/str(run_id),gateway=profile.uses_seedance_asset_library())
+                for ep in run["episodes"]:
+                    for job in ep["jobs"]:
+                        library=segment_versions.history(run,ep,job)
+                        if library["selected"]:job["done"]=True
+            else:
+                run["board"]["revision"]+=1
+            manager.write(conn,run)
+        return manager.public(run)
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/lines/{index}")
+    def edit_line(project_id:UUID,run_id:UUID,episode_id:UUID,index:int,body:LineEdit):
+        value=body.text.strip()
+        if not value:raise HTTPException(422,"译文不能为空")
+        with store.connect() as conn:
+            run=manager.read(conn,str(run_id),str(project_id))
+            profile=manager.profile(conn).for_production(run)
+        ep=next((e for e in run["episodes"] if e["id"]==str(episode_id)),None)
+        if not ep or not 0<=index<len(ep.get("lines",[])):raise HTTPException(404,"找不到台词")
+        cue=ep["lines"][index]
+        groups=native_av.dialogue_by_job(ep) if ep.get("jobs") else []
+        owner=next(((job,group,position) for job,group in zip(ep.get("jobs",[]),groups)
+                    for position,line in enumerate(group) if line is cue),None)
+        storyboard.require(owner,"这句台词还未分配到分段")
+        job,group,position=owner
+        def check_revision(current):
+            storyboard.require(can_edit_segment(current,job) and not video_work.manual(current)
+                               and current["board"]["revision"]==body.revision,
+                               "分镜已更新，请刷新后重试")
+        check_revision(run)
+        slot=native_av.prompt_slot(run["video_family"],job)
+        prompts=ep.get("prompt_edits",{})
+        if slot in prompts:
+            quotes=video_prompt.spoken_quotes(prompts[slot])
+            storyboard.require(len(quotes)==len(group),"请在编辑提示词中把本段对白逐句写在引号内")
+            revised=video_prompt.replace_spoken_quote(prompts[slot],quotes[position],value)
+            storyboard.require(revised is not None,"台词包含分隔引号，请在编辑提示词中调整")
+            prompts[slot]=revised
+            native_av.sync_prompt_dialogue(revised,group)
+        cue.setdefault("before_speech_fit",cue["text"])
+        cue["text"]=value
+        native_av.prepare_episode_prompts(run,ep,manager.root/str(run_id),gateway=profile.uses_seedance_asset_library())
+        run["board"]["revision"]+=1
+        run["video_confirmed"]=False
+        run.pop("video_episode_id",None)
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            check_revision(manager.read(conn,str(run_id),str(project_id)))
+            manager.write(conn,run)
+        return manager.public(run)
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/dialogue/remeasure")
+    def remeasure_dialogue(project_id:UUID,run_id:UUID,episode_id:UUID,revision:int=Body(embed=True,ge=0)):
+        # Older pages can still refresh the estimate without changing any draft or revision.
+        with store.connect() as conn:
+            run=manager.read(conn,str(run_id),str(project_id))
+        if not any(ep["id"]==str(episode_id) for ep in run["episodes"]):
+            raise HTTPException(404,"找不到分集")
+        return manager.public(run)
+
+    def prompt_context(conn,project_id,run_id,episode_id,start,revision=None):
+        run=manager.read(conn,str(run_id),str(project_id))
+        ep,index,job=segment_versions.locate(run,episode_id,start)
+        storyboard.require(can_edit_segment(run,job) and (revision is None or run["board"]["revision"]==revision)
+                           and not conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
+                                                (str(run_id),)).fetchone(),
+                           "分镜或生成任务已更新，请刷新后查看")
+        return run,ep,index,job
+
+    def reference_layout(entries):
+        return hashlib.sha256(json.dumps(entries,sort_keys=True).encode()).hexdigest()
+
+    def prompt_reference_view(run,ep,job,entries):
+        return dict(reference_images=entries,video_assets=native_av.video_assets(run,ep,job),
+                    shot_assets={n+1:native_av.job_shot_assets(run,ep,job,n) for n in job["shots"]},
+                    layout=reference_layout(entries))
+
+    @router.get(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/prompt")
+    def prompt_draft(project_id:UUID,run_id:UUID,episode_id:UUID,start:int):
+        with store.connect() as conn:
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start)
+            gateway=manager.profile(conn).for_production(run).uses_seedance_asset_library()
+        folder=manager.root/str(run_id)/str(episode_id)
+        try:
+            entries=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+        except ServiceFailure as exc:
+            raise HTTPException(409,str(exc)) from exc
+        mentions=video_prompt.editor_mentions(run["board"]["images"])
+        return dict(prompt=native_av.prompt_with_editable_references(run,ep,job,entries,mentions),
+                    revision=run["board"]["revision"],references=prompt_reference_view(run,ep,job,entries),
+                    asset_mentions=mentions)
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/prompt/preview")
+    def preview_prompt(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,body:PromptPreview):
+        with store.connect() as conn:
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
+            gateway=manager.profile(conn).for_production(run).uses_seedance_asset_library()
+        sync_prompt_references(run,ep,job,body.prompt)
+        try:
+            entries=native_av.reference_entries(run,ep,manager.root/str(run_id)/str(episode_id),job,index,gateway=gateway)
+        except ServiceFailure as exc:
+            raise HTTPException(409,str(exc)) from exc
+        return prompt_reference_view(run,ep,job,entries)
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/prompt/mention")
+    def preview_prompt_mention(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,body:PromptMentionPreview):
+        with store.connect() as conn:
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
+            gateway=manager.profile(conn).for_production(run).uses_seedance_asset_library()
+        folder=manager.root/str(run_id)/str(episode_id)
+        images=run["board"]["images"]
+        try:
+            apply_prompt_mentions(run,ep,job,body.mentions)
+            old=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+            storyboard.require(body.reference_layout is None or body.reference_layout==reference_layout(old),
+                               "参考图顺序已更新，请重新打开提示词编辑")
+            apply_prompt_mentions(run,ep,job,[body.addition])
+            new=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+        except ServiceFailure as exc:
+            raise HTTPException(409,str(exc)) from exc
+        key=str(body.addition.asset_id)
+        return dict(before=native_av.remap_prompt_references(body.before,old,new,images=images),
+                    token=video_prompt.editor_mentions(images)[key],
+                    after=native_av.remap_prompt_references(body.after,old,new,images=images),
+                    references=prompt_reference_view(run,ep,job,new))
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/prompt")
+    def edit_prompt(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,body:PromptEdit):
+        if not body.prompt.strip():
+            raise HTTPException(422,"提示词不能为空")
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
+            if body.sync_shot_references:
+                sync_prompt_references(run,ep,job,body.prompt)
+            else:
+                apply_prompt_mentions(run,ep,job,body.mentions)
+            slot=native_av.prompt_slot(run["video_family"],job)
+            prompt=native_av.final_video_prompt(body.prompt)
+            ep.setdefault("prompt_edits",{})[slot]=prompt
+            if job.get("real_time"):ep.setdefault("prompt_timebases",{})[slot]="realtime"
+            profile=manager.profile(conn).for_production(run)
+            folder=manager.root/str(run_id)/str(episode_id)
+            gateway=profile.uses_seedance_asset_library()
+            try:
+                if body.reference_layout is not None:
+                    entries=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+                    storyboard.require(body.reference_layout==reference_layout(entries),
+                                       "参考图顺序已更新，请重新打开提示词编辑")
+                cues=native_av.dialogue_by_job(ep)[index]
+                native_av.sync_prompt_dialogue(prompt,cues)
+                job["prompt"],_=native_av.job_request(run,ep,folder,job,index,
+                    cues,preview=True,gateway=gateway,
+                    refresh_reference_guide=body.editable_body)
+            except ServiceFailure as exc:
+                raise HTTPException(409,str(exc)) from exc
+            if body.editable_body:
+                ep["prompt_edits"][slot]=job["prompt"]
+            job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+            run["board"]["revision"]+=1
+            manager.write(conn,run)
+        return manager.public(run,profile=profile)
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/references")
+    def edit_references(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,body:ShotReferenceEdit):
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
+            board=run["board"]
+            shot=body.shot-1
+            keys=list(dict.fromkeys(str(key) for key in body.asset_ids)) if body.asset_ids is not None else None
+            profile=manager.profile(conn).for_production(run)
+            gateway=profile.uses_seedance_asset_library()
+            folder=manager.root/str(run_id)/str(episode_id)
+            try:
+                old=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+            except ServiceFailure:
+                old=[]
+            slot=native_av.prompt_slot(run["video_family"],job)
+            set_shot_references(run,ep,job,shot,keys)
+            try:
+                new=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+                prompts=ep.get("prompt_edits",{})
+                if slot in prompts:
+                    prompts[slot]=native_av.remap_prompt_references(prompts[slot],old,new,images=board["images"])
+                job["prompt"],_=native_av.job_request(run,ep,folder,job,index,native_av.dialogue_by_job(ep)[index],
+                    preview=True,gateway=gateway,refresh_reference_guide=True)
+                if slot in prompts:
+                    prompts[slot]=job["prompt"]
+                job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+            except ServiceFailure as exc:
+                raise HTTPException(409,str(exc)) from exc
+            board["revision"]+=1
+            manager.write(conn,run)
+        return manager.public(run)
+
+    @router.post(path + "/{run_id}/assets/{image_id}/binding")
+    def bind_reference(project_id:UUID,run_id:UUID,image_id:UUID,body:AssetBinding):
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run=manager.read(conn,str(run_id),str(project_id))
+            item=(run.get("board") or {}).get("images",{}).get(str(image_id))
+            storyboard.require(item and run.get("pipeline")=="native_av" and run["state"]=="design" and
+                run["board"]["revision"]==body.revision and not run["board"]["released"],"此定稿当前不可变更")
+            item["provider_asset"]=body.asset_uri
+            run["board"]["revision"]+=1
+            manager.write(conn,run)
+        return manager.public(run)
+
+    @router.post(path + "/{run_id}/design")
+    def design(project_id: UUID, run_id: UUID, body: storyboard.DesignEdit):
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = manager.read(conn,str(run_id),str(project_id))
+            storyboard.require(run.get("pipeline")=="native_av","此版本已归档")
+            if run.get("agent"):
+                phase=run["agent"]["phase"]
+                phases={"art","identities","production","delivery","completed"}
+                storyboard.require(phase in phases and body.action in {"approve","activate_version","redraw","redraw_all","redraw_selected"},
+                                   "Agent 已接手此版本，请从 Agent 计划确认归属、定稿或交付")
+            if body.action in {"activate_version","redraw","redraw_all","redraw_selected"}:
+                storyboard.require(not conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
+                                                    (run["id"],)).fetchone(),"当前正在中止制作")
+                storyboard.require(not video_work.manual(run),"请先完成当前分段视频任务")
+            storyboard.edit(run,body,folder=manager.root/str(run_id))
+            manager.write(conn,run)
+        if run["state"] == "queued":
+            manager.launch(str(run_id),str(project_id))
+        return manager.public(run)
+
+    @router.get(path + "/{run_id}/episodes/{episode_id}/evidence/{frame}")
+    def evidence_frame(project_id:UUID,run_id:UUID,episode_id:UUID,frame:int):
+        with store.connect() as conn:
+            run=manager.read(conn,str(run_id),str(project_id))
+        file=manager.root/str(run_id)/"inventory"/f"{episode_id}-{frame}.jpg"
+        ep=next((e for e in run["episodes"] if e["id"]==str(episode_id)),None)
+        if not ep or not 0<=frame<ep.get("frames",0):
+            raise HTTPException(404,"证据帧不可用")
+        if not file.is_file():
+            if not director.can_adjust_reference(run):
+                raise HTTPException(404,"证据帧不可用")
+            director.visual_inventory.prepare_frames(run,manager.root/str(run_id),[(ep["id"],0,frame)])
+        return FileResponse(file,media_type="image/jpeg")
+
+    @router.get(path + "/{run_id}/images/{version}")
+    def design_image(project_id: UUID, run_id: UUID, version: UUID):
+        with store.connect() as conn:
+            run = manager.read(conn,str(run_id),str(project_id))
+        requested=str(version)
+        item = next((i for i in (run.get("board") or {}).get("images", {}).values()
+                     if (i["version"]==requested and i["status"] in {"ready","approved"}) or
+                     any(entry["version"]==requested for entry in storyboard.retained_versions(i))), None)
+        if not item:
+            raise HTTPException(404, "找不到此设计图")
+        file=storyboard.image_file(manager.root / str(run_id), {"version":requested})
+        if not file.is_file():
+            raise HTTPException(404,"设计图文件缺失")
+        with file.open("rb") as stream:
+            mime=image_type(stream.read(16))
+        return FileResponse(file,media_type=mime)
+
+    @router.get(path + "/{run_id}/episodes/{episode_id}/source-frame/{index}")
+    def source_frame(project_id: UUID, run_id: UUID, episode_id: UUID, index: int):
+        with store.connect() as conn:
+            run = manager.read(conn,str(run_id),str(project_id))
+        storyboard.locate(run,episode_id,index)
+        frame = manager.root / str(run_id) / str(episode_id) / f"source-{index}.jpg"
+        if not frame.is_file():
+            raise HTTPException(404, "原片参考帧尚未就绪")
+        return FileResponse(frame,media_type="image/jpeg")
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/shots/{index}/review")
+    def review(project_id: UUID, run_id: UUID, episode_id: UUID, index: int, decision: ShotReview):
+        return manager.review(str(project_id), str(run_id), str(episode_id), index, decision)
+
+    @router.get(path + "/{run_id}/episodes/{episode_id}/review-video")
+    def review_video(project_id: UUID, run_id: UUID, episode_id: UUID, generation: UUID):
+        with store.connect() as conn:
+            run = manager.read(conn, str(run_id), str(project_id))
+        ep = next((ep for ep in run["episodes"] if ep["id"] == str(episode_id)), None)
+        if not ep or ep.get("generation") != str(generation) or ep["stage"] not in {"review","completed"}:
+            raise HTTPException(404, "审核版本已变更")
+        return FileResponse(manager.root / str(run_id) / str(episode_id) / "final.mp4", media_type="video/mp4")
+
+    @router.get(path + "/{run_id}/episodes/{episode_id}/file")
+    def output(project_id: UUID, run_id: UUID, episode_id: UUID, download: bool = False):
+        with store.connect() as conn:
+            run = manager.read(conn, str(run_id), str(project_id))
+        ep = next((ep for ep in run["episodes"] if ep["id"] == str(episode_id)), None)
+        file = manager.root / str(run_id) / str(episode_id) / "final.mp4"
+        ready=ep and (ep["stage"] in {"review","completed"} if run.get("pipeline")=="native_av" else
+                      ep["stage"]=="completed" and ("art_direction" not in run or run["state"]=="completed"))
+        if not ready or not file.is_file():
+            raise HTTPException(404, "该集成片尚未就绪")
+        filename = f"{run['title']}-第{ep['position']}集-{run['country']}-{run['locale']}.mp4"
+        return FileResponse(file, media_type="video/mp4", filename=filename if download else None)
+    segment_versions.mount(router,path,manager,store)
+    return router

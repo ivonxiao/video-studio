@@ -1,0 +1,19 @@
+{
+  "You owe me sixty thousand dollars.": {
+    "kind": "story_fact",
+    "explanation": "The loan changes from USD 40,000 to USD 60,000.",
+    "fact_changes": [
+      {"fact_id": "loan-amount", "new_text": "The loan is USD 60,000."}
+    ]
+  },
+  "You still owe me forty grand.": {
+    "kind": "wording",
+    "explanation": "Forty grand preserves the approved loan amount.",
+    "fact_changes": []
+  },
+  "You still owe me sixty grand.": {
+    "kind": "wording",
+    "explanation": "Sixty grand preserves the approved loan amount.",
+    "fact_changes": []
+  }
+}

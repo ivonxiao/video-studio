@@ -1,0 +1,48 @@
+# Python dependencies, caches and build output
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+/build/
+/dist/
+
+# Frontend dependencies, build output and browser test artifacts
+node_modules/
+/web/dist/
+.playwright-cli/
+playwright-report/
+test-results/
+
+# Local configuration, project data and database sidecars
+.env
+.env.*
+!.env.example
+.studio-data/
+media.key
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+/:memory:.ses
+
+# Keep the bundled face models and their licenses trackable
+/models/
+/video_studio/models/*
+!/video_studio/models/face_detection_yunet_2023mar.onnx
+!/video_studio/models/face_detection_yunet.LICENSE
+!/video_studio/models/face_recognition_sface_2021dec.onnx
+!/video_studio/models/face_recognition_sface.LICENSE
+
+# macOS filesystem metadata
+.DS_Store
+._*

@@ -1403,6 +1403,8 @@ class ProductionTest(unittest.TestCase):
                 self.assertEqual(sheet,storyboard.image_file(folder,localized))
                 self.assertIn("Pictured person 1 uses performer sheet 1",prompt)
                 self.assertIn("A dated print shows a woman in a laboratory.",prompt)
+                self.assertIn(storyboard.STANDALONE_PROP,prompt)
+                self.assertTrue(prompt.endswith("Confine the specified pictured people to the physical image area of the prop."))
                 self.assertEqual(request.call_count,n+1)
             self.assertEqual(ask.call_count,2)
             self.assertEqual(ask.call_args_list[0].args[3],[("照片道具原片证据 1",source)])
@@ -1514,6 +1516,8 @@ class ProductionTest(unittest.TestCase):
                     self.assertIn("one square",prompt)
                     self.assertIn("pure white (#FFFFFF)",prompt)
                     self.assertIn("cast shadows",prompt)
+                    self.assertIn(storyboard.STANDALONE_PROP,prompt)
+                    self.assertTrue(prompt.endswith("Exclude all human figures, portraits and human imagery from the prop and its surroundings."))
                     self.assertNotIn(note,prompt)
                     self.assertIn("USD 55000 becomes ¥366,052.50 (CNY)",prompt)
                     fx.assert_called_once_with("USD","CNY")
@@ -1529,7 +1533,7 @@ class ProductionTest(unittest.TestCase):
         services=TestServices()
         assets=(
             ("settings","中式传统书房","采光良好，陈列有古董瓷器摆件","推门进入书房",
-             "里斯本住宅书房，暖白石灰墙与浅橡木书架","保留书房入口和日间采光",("中式","古董瓷器")),
+             "里斯本住宅书房，暖白石灰墙与浅橡木书架","保留书房入口和日间采光，学生坐在书桌旁",("中式","古董瓷器")),
             ("props","竹纹镂空金属书签","刻有竹子图样，配祥云挂坠","被放到信封上压住封口",
              "带葡式瓷砖几何纹的窄黄铜片","须足够重以压住信封封口",("竹纹","竹子","祥云","镂空")),
             ("props","棕色封面老旧线装书","书页泛黄，书脊有线装装订痕迹","从书架掉落的旧书",
@@ -1553,6 +1557,7 @@ class ProductionTest(unittest.TestCase):
             prepare_asset_designs(manager,run,Path(tmp),items)
             prepare_asset_designs(manager,run,Path(tmp),items)
             ask.assert_called_once()
+            self.assertIn("completely unoccupied set",ask.call_args.args[1])
             self.assertEqual(ask.call_args.args[2]["target_market"],"Portugal (PT)")
             self.assertEqual(ask.call_args.args[3],[])
             self.assertIn("中式传统书房",str(ask.call_args.args[2]))
@@ -1564,12 +1569,61 @@ class ProductionTest(unittest.TestCase):
                     self.assertIsNone(approved)
                     self.assertIn(design,prompt)
                     self.assertIn(continuity,prompt)
+                    if kind=="settings":
+                        self.assertTrue(prompt.endswith(storyboard.EMPTY_LOCATION))
                     for text in removed:
                         self.assertNotIn(text,prompt)
+
+    def test_asset_designs_run_in_parallel_and_start_images_before_later_designs_return(self):
+        from threading import Barrier, Event
+        from video_studio.llm_usage import run_scope
+        from video_studio.localized_art import current_design, prepare_asset_designs
+
+        items=[dict(id=str(n),kind="props",name=f"物件 {n}",note="剧情线索",episode="ep",index=0,
+                    refs=[],version=str(uuid4()),status="pending") for n in range(11)]
+        run=dict(country="US",locale="en-US",art_direction={},agent=dict(assets=[]),episodes=[],
+                 board=dict(revision=0,images={item["id"]:item for item in items}))
+        manager=SimpleNamespace(save=lambda r:json.dumps(r),model_config=lambda _:object(),
+                                settings=lambda:SimpleNamespace(public_llm=lambda:True))
+        design_started=Barrier(3)
+        first_image=Event()
+        generated=[]
+
+        def ask(_config,_prompt,context,_pictures,schema):
+            self.assertEqual(run_scope.get(),"asset-pipeline")
+            ids=[row["asset_id"] for row in context["assets"]]
+            design_started.wait(timeout=5)
+            if "0" not in ids:
+                self.assertTrue(first_image.wait(timeout=5),"first image waited for all designs")
+            return schema.model_validate(dict(designs=[dict(asset_id=key,design="本地化图稿",continuity="") for key in ids]),
+                                         context=context)
+
+        def image(item):
+            self.assertTrue(current_design(item))
+            if not generated:
+                self.assertEqual(sum(bool(current_design(art)) for art in items),5)
+                first_image.set()
+            generated.append(item["id"])
+
+        token=run_scope.set("asset-pipeline")
+        try:
+            with TemporaryDirectory() as tmp,patch("video_studio.director.ask",side_effect=ask) as requests:
+                prepare_asset_designs(manager,run,Path(tmp),items,on_ready=image)
+                self.assertEqual(requests.call_count,3)
+        finally:
+            run_scope.reset(token)
+        self.assertCountEqual(generated,[item["id"] for item in items])
 
     def test_prop_text_defaults_to_blank_and_preserves_only_evidenced_inscriptions(self):
         from pydantic import ValidationError
         from video_studio.localized_art import AssetDesigns
+
+        context={"assets":[dict(asset_id="letter",kind="props")]}
+        echoed=dict(asset_id="letter",kind="props",design="信封",continuity="")
+        brief=AssetDesigns.model_validate(dict(designs=[echoed]),context=context)
+        self.assertNotIn("kind",brief.designs[0].model_dump())
+        with self.assertRaises(ValidationError):
+            AssetDesigns.model_validate(dict(designs=[dict(echoed,kind="settings")]),context=context)
 
         run=dict(country="US",locale="en-US",art_direction={},agent={"assets":[dict(candidate="letter",
                  kind="props",name="纸信封",reason="小女孩抱着信封出镜")]},

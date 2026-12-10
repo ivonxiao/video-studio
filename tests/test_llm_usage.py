@@ -1,30 +1,370 @@
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
+from botocore.exceptions import ClientError
 from openai import OpenAI
 from fastapi.testclient import TestClient
 
 from video_studio import director,episode_scan,visual_inventory
 from video_studio.admin import create_app
 from video_studio.llm import LLMConfig
+from video_studio.media_usage import MediaPrice, input_output_cost, provider_usage
 from video_studio.projects import ProjectStore
 from video_studio.productions import Production
-from video_studio.llm_usage import run_scope
+from video_studio.render_services import MediaProfile
+from video_studio.llm_usage import project_scope, run_scope
 from video_studio.model_errors import ModelFailure
 
 
 class ModelUsageTest(TestCase):
+    def test_new_video_connection_can_be_priced_before_activation(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            services="/api/production/services"
+            presets="/api/production/media-presets"
+            active=client.get(services).raise_for_status().json()["profile"]
+            request=dict(kind="video",family="seedance-2.0-mini",name="备用视频渠道",
+                         connection=dict(model="custom-video-alias",base_url="https://video.example/v3/",
+                                         api_key="saved-channel-secret",video_protocol="ark"))
+            response=client.put(presets,json=request).raise_for_status()
+            self.assertNotIn(request["connection"]["api_key"],response.text)
+            saved=response.json()["profiles"][0]
+            self.assertEqual(client.get(services).json()["profile"],active)
+            price=dict(mode="tokens",unit_rate=7)
+            priced=client.put("/api/costs/pricing",json=dict(model_key=saved["cost_model"]["key"],price=price))
+            self.assertEqual(priced.raise_for_status().status_code,200)
+
+            applied=client.post(f"{presets}/{saved['id']}/activate").raise_for_status().json()["profile"]
+            self.assertEqual(applied["video_family"],active["video_family"])
+            self.assertEqual(applied["seedance_mini_model"],"custom-video-alias")
+            self.assertEqual(applied["video_base"],"https://video.example/v3")
+            manager=Production(ProjectStore(Path(tmp)))
+            with manager.store.connect() as conn:
+                self.assertEqual(manager.keys(conn)["video"],request["connection"].pop("api_key"))
+
+            request.update(id=saved["id"],name="更新名称")
+            client.put(presets,json=request).raise_for_status()
+            request["connection"]["base_url"]="https://other.example/v3"
+            self.assertEqual(client.put(presets,json=request).status_code,409)
+
+    def test_seedance_output_tokens_are_priced_without_input_tokens(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            profile=MediaProfile(video_family="seedance-2.0-mini",seedance_mini_model="seedance-test")
+            edit=profile.model_dump(exclude_unset=True)
+            client.patch("/api/production/services",json=edit).raise_for_status()
+            ledger=Production(ProjectStore(Path(tmp))).settings().ledger
+            model=profile.cost_model("video")
+            usage=dict(status="success",total_tokens=10_000,output_tokens=10_000,media_seconds=5)
+            old=ledger.start_media(model,5,"720p")
+            ledger.finish_media(old,usage.copy())
+            price=dict(mode="io_tokens",input_rate=10,cached_input_rate=3,output_rate=6)
+            client.put("/api/costs/pricing",json=dict(model_key=model["key"],price=price)).raise_for_status()
+            new=ledger.start_media(model,5,"720p")
+            ledger.finish_media(new,usage.copy())
+
+            report=client.get("/api/costs",params=dict(kind="video")).raise_for_status().json()
+            self.assertEqual(report["totals"]["priced"],2)
+            rows={row["id"]:row for row in report["rows"]}
+            self.assertEqual(rows[old]["price_source"],"backfill")
+            self.assertIsNone(rows[new]["price_source"])
+            for row in rows.values():
+                self.assertAlmostEqual(row["cost"],.06)
+                self.assertTrue(row["output_token_billing"])
+                self.assertIsNone(row["input_tokens"])
+            self.assertIsNone(MediaPrice(**price).cost(dict(rows[old],protocol="wan3")))
+            self.assertIsNone(MediaPrice(**price).cost(dict(rows[old],total_tokens=11_000)))
+
+    def test_media_presets_restore_each_connection_and_keep_prices_when_inactive(self):
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            services="/api/production/services"
+            presets="/api/production/media-presets"
+            pricing="/api/costs/pricing"
+            routes=(
+                ("image",None,"openai",dict(image_provider="gpt-image"),"gpt_image_model","image",.25),
+                ("video","seedance-2.0","video",{},"seedance_20_model","tokens",7),
+                ("speech",None,"speech",{},"speech_model","second",.0025),
+            )
+            manager=Production(ProjectStore(Path(tmp)))
+            for kind,family,service,options,model_field,mode,rate in routes:
+                with self.subTest(kind=kind):
+                    snapshots=[]
+                    for n in (1,2):
+                        endpoint=f"https://{kind}-{n}.example/v1"
+                        model=f"model-{kind}-{n}"
+                        key=f"secret-{kind}-{n}"
+                        client.patch(services,json={**options,service+"_base":endpoint,model_field:model,
+                                                    service+"_key":key}).raise_for_status()
+                        choice=next(row for row in client.get(pricing).raise_for_status().json()
+                                    if row["kind"]==kind and row["model"]==model)
+                        stored=client.put(presets,json=dict(kind=kind,name=f"{kind} {n}",family=family,
+                                                          expected_model_key=choice["key"])).raise_for_status()
+                        self.assertNotIn(key,stored.text)
+                        snapshots.append((stored.json()["id"],choice,endpoint,key))
+                    first,second=snapshots
+                    priced=client.put(pricing,json=dict(model_key=first[1]["key"],price=dict(mode=mode,unit_rate=rate)))
+                    self.assertEqual(priced.raise_for_status().status_code,200)
+                    for preset,quote,endpoint,key in (first,second,first):
+                        result=client.post(f"{presets}/{preset}/activate",json={}).raise_for_status()
+                        self.assertNotIn(key,result.text)
+                        self.assertEqual(result.json()["profile"][service+"_base"],endpoint)
+                        self.assertEqual(result.json()["profile"][model_field],quote["model"])
+                        with manager.store.connect() as conn:
+                            self.assertEqual(manager.keys(conn)[service],key)
+                    by_key={row["key"]:row for row in client.get(pricing).raise_for_status().json()}
+                    self.assertAlmostEqual(by_key[first[1]["key"]]["price"]["unit_rate"],rate)
+                    self.assertIsNone(by_key[second[1]["key"]]["price"])
+            self.assertEqual(len(client.get(presets).raise_for_status().json()),6)
+
+    def test_cost_report_fills_missing_prices_with_matching_configuration_only(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            edit=dict(expected_version=0,model="shared-model",protocol="responses",base_url="https://first.example/v1",
+                      api_key="test-key",currency="CNY")
+            client.put("/api/llm",json=edit).raise_for_status()
+            manager=Production(ProjectStore(Path(tmp)))
+            ledger=manager.settings().ledger
+            config=manager.model_config()
+            usage=dict(status="success",input_tokens=1000,cached_tokens=200,output_tokens=50,total_tokens=1050)
+            matched=ledger.start(config,"待补算")
+            ledger.finish(matched,usage)
+            priced=ledger.start(config,"已有估算")
+            ledger.finish(priced,dict(usage,cost=.008))
+            legacy=SimpleNamespace(model=config.model,protocol=config.protocol,max_output_tokens=8192,currency="CNY",
+                                   input_rate=None,output_rate=None)
+            ambiguous=ledger.start(legacy,"旧供应商不明")
+            ledger.finish(ambiguous,usage)
+
+            profile=MediaProfile(seedream_model="historical-image")
+            model=profile.cost_model("image")
+            media=ledger.start_media(model,None,"2K")
+            ledger.finish_media(media,dict(status="success",quantity=1))
+            self.assertEqual(client.get("/api/costs").json()["totals"]["priced"],1)
+
+            edit.update(expected_version=1,api_key=None,input_rate=2,cached_input_rate=.5,output_rate=10)
+            client.put("/api/llm",json=edit).raise_for_status()
+            client.put("/api/llm/profiles",json=dict(edit,expected_version=0,base_url="https://other.example/v1",
+                       api_key="other-key",input_rate=5)).raise_for_status()
+            ledger.save_price(model["key"],MediaPrice(mode="image",unit_rate=.06))
+            rows={row["id"]:row for row in client.get("/api/costs").raise_for_status().json()["rows"]}
+            self.assertAlmostEqual(rows[matched]["cost"],.0022)
+            self.assertEqual(rows[matched]["price_source"],"backfill")
+            self.assertEqual(rows[matched]["cached_input_rate"],.5)
+            self.assertEqual(rows[priced]["cost"],.008)
+            self.assertIsNone(rows[priced]["price_source"])
+            self.assertIsNone(rows[ambiguous]["cost"])
+            self.assertAlmostEqual(rows[media]["cost"],.06)
+            self.assertEqual(rows[media]["price_source"],"backfill")
+
+            client.put("/api/llm",json=dict(edit,expected_version=2,input_rate=12)).raise_for_status()
+            rows={row["id"]:row for row in client.get("/api/costs").raise_for_status().json()["rows"]}
+            self.assertAlmostEqual(rows[matched]["cost"],.0022)
+            self.assertEqual(rows[matched]["input_rate"],2)
+
+    def test_costs_record_media_units_and_pin_video_prices_at_submission(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            root=Path(tmp)
+            profile=MediaProfile(seedream_model="image-count",gpt_image_model="image-token",seedance_20_model="video-token",
+                                 wan_model="video-time",wan_base="https://wan.example/api/v1",speech_model="speech-time")
+            client.patch("/api/production/services",json=profile.model_dump(exclude_unset=True)).raise_for_status()
+            models={row["model"]:row for row in client.get("/api/costs/pricing").raise_for_status().json()}
+
+            def price(model, mode, **rates):
+                client.put("/api/costs/pricing",json=dict(model_key=models[model]["key"],
+                    price=dict(mode=mode,currency="USD",**rates))).raise_for_status()
+
+            price("image-count","image",unit_rate=.3)
+            price("image-token","image_tokens",input_rate=5,image_input_rate=8,output_rate=30)
+            price("video-token","tokens",unit_rate=4)
+            price("video-time","second",unit_rate=.15)
+            price("speech-time","second",unit_rate=.02)
+            manager=Production(ProjectStore(root))
+            ledger=manager.settings().ledger
+            keys={name:"secret-test" for name in ("ark","openai","speech","wan")}
+            ark=manager.media_services(profile,keys)
+            gpt=manager.media_services(profile.model_copy(update=dict(image_provider="gpt-image")),keys)
+            wan=manager.video_services(profile.model_copy(update=dict(video_family="wan3")),keys)
+            finished="https://example.test/output.mp4"
+            media_run=str(uuid4())
+            scope=run_scope.set(media_run)
+            try:
+                audio=root/"speech.mp3"
+                audio.write_bytes(b"input")
+                submitted=[
+                    httpx.Response(200,json=dict(data=[dict(b64_json="aW1hZ2U=")],usage=dict(generated_images=1,output_tokens=12))),
+                    httpx.Response(200,json=dict(data=[dict(b64_json="aW1hZ2U=")],usage=dict(input_tokens=300,
+                        output_tokens=700,total_tokens=1000,input_tokens_details=dict(text_tokens=100,image_tokens=200)))),
+                    httpx.Response(200,json=dict(id="ark-task")),
+                    httpx.Response(200,json=dict(output=dict(task_id="wan-task"))),
+                    httpx.Response(200,json=dict(duration=7.25,segments=[])),
+                ]
+                with patch("video_studio.render_services.httpx.post",side_effect=submitted):
+                    for i,svc in enumerate((ark,gpt)):
+                        svc.image(None,None,"prompt",(1024,1024),root/f"image-{i}.bin")
+                    self.assertEqual(ark.submit_video("prompt",[],8,"9:16"),"ark-task")
+                    self.assertEqual(wan.submit_video("prompt",[],10,"9:16"),"wan-task")
+                    self.assertEqual(ark.transcribe(audio),[])
+                price("video-token","tokens",unit_rate=40)
+                with patch("video_studio.render_services.httpx.Client") as polling:
+                    get=polling.return_value.__enter__.return_value.get
+                    get.side_effect=[
+                        httpx.Response(200,json=dict(status="succeeded",content=dict(video_url=finished),
+                                                    usage=dict(completion_tokens=4000),duration=7)),
+                        httpx.Response(200,json=dict(status="succeeded",content=dict(video_url=finished))),
+                        httpx.Response(200,json=dict(output=dict(task_status="SUCCEEDED",video_url=finished))),
+                    ]
+                    self.assertEqual(ark.await_video("ark-task"),finished)
+                    self.assertEqual(ark.await_video("ark-task"),finished)
+                    self.assertEqual(wan.await_video("wan-task"),finished)
+                    wan.record_video_duration("wan-task",9.5)
+                config=SimpleNamespace(model="translation-test",protocol="responses",max_output_tokens=1000,
+                                       currency="USD",input_rate=1,output_rate=2)
+                call=ledger.start(config,"目标语言台词翻译")
+                ledger.finish(call,dict(status="success",input_tokens=100,output_tokens=50,total_tokens=150,cost=.0002))
+            finally:
+                run_scope.reset(scope)
+
+            report=client.get("/api/costs",params=dict(run_id=media_run)).raise_for_status().json()
+            self.assertEqual(report["totals"]["calls"],6)
+            rows={row["model"]:row for row in report["rows"]}
+            self.assertEqual(rows["image-count"]["quantity"],1)
+            self.assertAlmostEqual(rows["image-count"]["cost"],.3)
+            self.assertAlmostEqual(rows["image-token"]["cost"],.0231)
+            self.assertAlmostEqual(rows["video-token"]["cost"],.016)
+            self.assertEqual(rows["video-token"]["pricing"]["unit_rate"],4)
+            self.assertEqual(rows["video-token"]["media_seconds"],7)
+            self.assertEqual(rows["video-time"]["duration_source"],"output")
+            self.assertAlmostEqual(rows["video-time"]["cost"],1.425)
+            self.assertAlmostEqual(rows["speech-time"]["cost"],.145)
+            self.assertEqual(rows["translation-test"]["kind"],"text")
+            self.assertEqual(rows["translation-test"]["stage"],"目标语言台词翻译")
+            self.assertEqual(client.get("/api/costs?kind=video").json()["totals"]["calls"],2)
+            self.assertEqual(client.get("/api/llm/usage").json()["totals"]["calls"],1)
+            self.assertNotIn("secret-test",json.dumps(report))
+
+    def test_costs_group_all_versions_of_one_project_and_keep_asr_separate(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            project,other,first,second,unrelated=(str(uuid4()) for _ in range(5))
+            for key,title in ((project,"两版短剧"),(other,"另一部剧")):
+                client.post("/api/projects",json=dict(id=key,title=title)).raise_for_status()
+            store=ProjectStore(Path(tmp))
+            manager=Production(store)
+            ledger=manager.settings().ledger
+            with store.connect() as conn:
+                conn.executemany("INSERT INTO productions VALUES (?,?,?,?,?)",[
+                    (first,project,"first","review","{}"),(second,project,"second","review","{}"),
+                    (unrelated,other,"other","review","{}"),
+                ])
+
+            config=SimpleNamespace(model="text-test",protocol="responses",max_output_tokens=1000,
+                                   currency="CNY",input_rate=1,output_rate=2)
+            for run in (first,unrelated):
+                scope=run_scope.set(run)
+                try:
+                    call=ledger.start(config,"目标语言台词翻译")
+                    ledger.finish(call,dict(status="success",cost=1.5,input_tokens=100,cached_tokens=30,output_tokens=20,total_tokens=120))
+                finally:
+                    run_scope.reset(scope)
+            with store.connect() as conn:
+                conn.execute("UPDATE llm_calls SET kind='translation' WHERE run_id=?",(first,))
+
+            scope=run_scope.set(second)
+            title=project_scope.set((project,"两版短剧"))
+            try:
+                call=ledger.start_media(MediaProfile().cost_model("speech"),None,None)
+                ledger.finish_media(call,dict(status="success",media_seconds=12,total_tokens=15))
+            finally:
+                project_scope.reset(title)
+                run_scope.reset(scope)
+
+            selected=client.get("/api/costs",params=dict(project_id=project)).raise_for_status().json()
+            self.assertEqual(selected["totals"]["calls"],2)
+            self.assertEqual({row["kind"] for row in selected["rows"]},{"speech","text"})
+            self.assertEqual({row["run_id"] for row in selected["rows"]},{first,second})
+            self.assertEqual((selected["totals"]["input_tokens"],selected["totals"]["output_tokens"],selected["totals"]["tokens"]),(100,20,135))
+            asr=client.get("/api/costs",params=dict(project_id=project,kind="speech")).raise_for_status().json()
+            self.assertEqual(asr["totals"]["seconds"],12)
+            self.assertEqual(asr["totals"]["calls"],1)
+            whole=client.get("/api/costs").raise_for_status().json()
+            self.assertEqual({row["title"]:row["calls"] for row in whole["projects"]},{"两版短剧":2,"另一部剧":1})
+            summary=next(row for row in whole["projects"] if row["id"]==project)
+            self.assertEqual((summary["input_tokens"],summary["cached_tokens"],summary["output_tokens"],summary["tokens"]),(100,30,20,135))
+            self.assertEqual({p["id"] for p in whole["project_options"]},{project,other})
+
+            pricing_key=MediaProfile().cost_model("speech")["key"]
+            ledger.save_price(pricing_key,MediaPrice(mode="second",unit_rate=.04))
+            self.assertEqual(client.post("/api/costs/clear",json={"scope":"project"}).status_code,422)
+            self.assertEqual(client.post("/api/costs/clear",json={"scope":"all","project_id":project}).status_code,422)
+            self.assertEqual(client.post("/api/costs/clear",json={"scope":"project","project_id":project}).json(),{"deleted":2})
+            self.assertEqual(client.get("/api/costs").json()["totals"]["calls"],1)
+            self.assertEqual(client.get("/api/costs",params={"project_id":other}).json()["totals"]["calls"],1)
+            self.assertEqual(client.post("/api/costs/clear",json={"scope":"all"}).json(),{"deleted":1})
+            self.assertEqual(client.get("/api/costs").json()["totals"]["calls"],0)
+            self.assertEqual(ledger.pricing()[pricing_key]["unit_rate"],.04)
+            self.assertEqual(len(client.get("/api/projects").json()),2)
+
+    def test_image_cost_backfills_missing_cache_breakdown_at_regular_input_rate(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            edit=dict(image_provider="gpt-image",gpt_image_model="image-without-cache-breakdown")
+            client.patch("/api/production/services",json=edit).raise_for_status()
+            model=MediaProfile(**edit).cost_model("image")
+            ledger=Production(ProjectStore(Path(tmp))).settings().ledger
+            usage=dict(status="success",quantity=1,input_tokens=1000,output_tokens=200,total_tokens=1200)
+            old=ledger.start_media(model,None,"1024x1024")
+            ledger.finish_media(old,usage.copy())
+
+            price=dict(mode="io_tokens",input_rate=2,cached_input_rate=.5,output_rate=5)
+            client.put("/api/costs/pricing",json=dict(model_key=model["key"],price=price)).raise_for_status()
+            new=ledger.start_media(model,None,"1024x1024")
+            ledger.finish_media(new,usage.copy())
+
+            report=client.get("/api/costs",params=dict(kind="image")).raise_for_status().json()
+            self.assertEqual(report["totals"]["priced"],2)
+            rows={row["id"]:row for row in report["rows"]}
+            self.assertEqual(rows[old]["price_source"],"backfill")
+            self.assertIsNone(rows[new]["price_source"])
+            for row in rows.values():
+                self.assertAlmostEqual(row["cost"],.003)
+                self.assertIsNone(row["cached_tokens"])
+
+            price["output_rate"]=15
+            client.put("/api/costs/pricing",json=dict(model_key=model["key"],price=price)).raise_for_status()
+            report=client.get("/api/costs",params=dict(kind="image")).raise_for_status().json()
+            rows={row["id"]:row for row in report["rows"]}
+            self.assertAlmostEqual(report["costs"][0]["cost"],.008)
+            self.assertAlmostEqual(rows[old]["cost"],.005)
+            self.assertEqual(rows[old]["pricing"]["output_rate"],15)
+            self.assertAlmostEqual(rows[new]["cost"],.003)
+            self.assertEqual(rows[new]["pricing"]["output_rate"],5)
+
+    def test_cached_input_is_a_subset_and_requires_a_separate_rate(self):
+        price=MediaPrice(mode="io_tokens",input_rate=2,cached_input_rate=0,output_rate=5)
+        usage=provider_usage({"usage":{"prompt_tokens":1000,"completion_tokens":200,"prompt_cache_hit_tokens":400}})
+        self.assertEqual(usage["cached_tokens"],400)
+        self.assertAlmostEqual(price.cost(usage),.0022)
+        self.assertIsNone(input_output_cost(1000,400,200,2,None,5))
+        self.assertIsNone(input_output_cost(1000,None,200,2,.5,5))
+        self.assertIsNone(input_output_cost(1000,1001,200,2,.5,5))
+        self.assertAlmostEqual(input_output_cost(1000,0,200,2,None,5),.003)
+        self.assertEqual(MediaProfile(speech_model="gpt-4o-mini-transcribe").cost_model("speech")["default_mode"],"io_tokens")
+        self.assertEqual(MediaProfile(speech_model="qwen-audio-3.1-asr-flash").cost_model("speech")["default_mode"],"second")
+
     def test_settings_limits_truncation_unknown_usage_and_historical_rates(self):
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}),TestClient(create_app(),base_url="http://localhost") as client:
             edit=dict(expected_version=0,model="doubao-seed-test",base_url="https://example.test",protocol="chat_completions",
-                      api_key="private-test",max_output_tokens=9123,input_rate=2,output_rate=8,currency="CNY")
+                      api_key="private-test",max_output_tokens=9123,input_rate=2,cached_input_rate=.5,output_rate=8,currency="CNY")
             client.put("/api/llm",json=edit).raise_for_status()
             config=Production(ProjectStore(Path(tmp))).model_config()
             clip=Path(tmp)/"episode.mp4"
@@ -34,7 +374,7 @@ class ModelUsageTest(TestCase):
                 self.assertEqual(body["max_tokens"],9123)
                 self.assertTrue(body["messages"][1]["content"][-1]["video_url"]["url"].startswith("data:video/mp4;base64,"))
                 return httpx.Response(200,json=dict(id="abc",created=1,object="chat.completion",model=config.model,
-                    usage=dict(prompt_tokens=1000,completion_tokens=400,total_tokens=1400),
+                    usage=dict(prompt_tokens=1000,completion_tokens=400,total_tokens=1400,prompt_tokens_details=dict(cached_tokens=250)),
                     choices=[dict(index=0,finish_reason="length",message=dict(role="assistant",content="{"))]))
             token=run_scope.set("run-a")
             try:
@@ -42,7 +382,7 @@ class ModelUsageTest(TestCase):
                     director.ask(config,"episode",{},[("video",clip)],episode_scan.EpisodeScan)
             finally:
                 run_scope.reset(token)
-            edit.update(expected_version=1,output_rate=20,protocol="responses")
+            edit.update(expected_version=1,cached_input_rate=1.5,output_rate=20,protocol="responses")
             client.put("/api/llm",json=edit).raise_for_status()
             config=Production(ProjectStore(Path(tmp))).model_config()
             def responses(req):
@@ -56,12 +396,14 @@ class ModelUsageTest(TestCase):
                 director.ask(config,"",{},[("video",clip)],episode_scan.EpisodeScan)
             summary=client.get("/api/llm/usage").json()
             self.assertEqual(summary["totals"],dict(calls=2,failed=1,metered=1,priced=1,input_tokens=1000,output_tokens=400,tokens=1400))
-            self.assertAlmostEqual(summary["costs"][0]["cost"],.0052)
+            self.assertAlmostEqual(summary["costs"][0]["cost"],.004825)
             self.assertEqual(summary["rows"][0]["status"],"success")
             self.assertIsNone(summary["rows"][0]["cost"])
             scoped=client.get("/api/llm/usage?run_id=run-a").json()
             self.assertEqual(scoped["rows"][0]["finish_reason"],"length")
             self.assertEqual(scoped["rows"][0]["output_rate"],8)
+            self.assertEqual(scoped["rows"][0]["cached_input_rate"],.5)
+            self.assertEqual(scoped["rows"][0]["cached_tokens"],250)
             self.assertNotIn("private-test",json.dumps(summary))
             self.assertNotIn("base64",json.dumps(summary))
             self.assertEqual(client.get("/api/llm/usage?page=2&size=1").json()["rows"][0]["status"],"failed")
@@ -179,6 +521,100 @@ class ModelUsageTest(TestCase):
         self.assertEqual((candidate["name"],candidate["sample"]),("new:key",78))
         self.assertFalse(run["agent"]["issues"])
 
+    def test_large_analysis_video_uses_one_temporary_cos_url_across_retries(self):
+        signed="https://assets-123.cos.ap-shanghai.myqcloud.com/analysis.mp4?signature=temporary"
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            client.put("/api/llm",json=dict(expected_version=0,model="vision-test",base_url="https://example.test",
+                                           protocol="chat_completions",api_key="test")).raise_for_status()
+            client.patch("/api/production/services",json=dict(cos_base="https://assets-123.cos.ap-shanghai.myqcloud.com",
+                cos_secret_id="storage-id",cos_key="storage-secret")).raise_for_status()
+            config=Production(ProjectStore(Path(tmp))).model_config("assets")
+            short=Path(tmp)/"short.mp4"
+            short.write_bytes(b"short")
+            long=Path(tmp)/"long.mp4"
+            with long.open("wb") as file:
+                file.truncate(7_500_000)
+            requests=[]
+            def reply(request):
+                body=json.loads(request.content)
+                requests.append([part["video_url"]["url"] for part in body["messages"][1]["content"]
+                                 if part["type"]=="video_url"])
+                output="{}" if len(requests)==1 else '{"assets":[],"beats":[]}'
+                return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model="vision-test",
+                    choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=output))]))
+            with patch("boto3.client") as storage,patch("video_studio.director.OpenAI",side_effect=lambda **kw:
+                OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
+                cos=storage.return_value
+                cos.generate_presigned_url.return_value=signed
+                result=director.ask(config,"analyse",{},[("short",short),("long",long)],episode_scan.EpisodeScan)
+            self.assertEqual(result.assets,[])
+            self.assertEqual(requests,[["data:video/mp4;base64,c2hvcnQ=",signed]]*2)
+            cos.put_object.assert_called_once()
+            uploaded=cos.put_object.call_args.kwargs
+            self.assertEqual(uploaded["ContentType"],"video/mp4")
+            params={key:uploaded[key] for key in ("Bucket","Key")}
+            cos.generate_presigned_url.assert_called_once_with("get_object",Params=params,ExpiresIn=3600)
+            cos.delete_object.assert_called_once_with(**params)
+
+    def test_project_reuses_analysis_video_across_models_and_cleans_up_on_delete(self):
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            project=str(uuid4())
+            endpoint=f"/api/projects/{project}"
+            client.post("/api/projects",json=dict(id=project,title="短剧")).raise_for_status()
+            host="assets-123.cos.ap-shanghai.myqcloud.com"
+            client.patch("/api/production/services",json=dict(cos_base=f"https://{host}",
+                cos_secret_id="storage-id",cos_key="storage-secret")).raise_for_status()
+            fields=dict(base_url="https://example.test",protocol="chat_completions",api_key="test")
+            root=Path(tmp)
+            paths=[root/name for name in ("episode.mp4","same-video.mp4")]
+            for path in paths:
+                with path.open("wb") as file:
+                    file.write(b"same video")
+                    file.truncate(7_500_000)
+
+            requests=[]
+            def reply(request):
+                body=json.loads(request.content)
+                requests.append((body["model"], body["messages"][1]["content"][-1]["video_url"]["url"]))
+                return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model=body["model"],
+                    choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",
+                                 content='{"assets":[],"beats":[]}'))]))
+
+            with patch("boto3.client") as storage,patch("video_studio.director.OpenAI",side_effect=lambda **kw:
+                OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
+                cos=storage.return_value
+                cos.head_object.side_effect=[
+                    ClientError(dict(Error=dict(Code="404"),ResponseMetadata=dict(HTTPStatusCode=404)),"HeadObject"),
+                    {},
+                    ClientError(dict(Error=dict(Code="403"),ResponseMetadata=dict(HTTPStatusCode=403)),"HeadObject"),
+                ]
+                urls=[f"https://{host}/analysis.mp4?signature={i}" for i in range(3)]
+                cos.generate_presigned_url.side_effect=urls
+                token=project_scope.set((project,"短剧"))
+                try:
+                    for version,model in enumerate(("first-model","second-model")):
+                        client.put("/api/llm",json=dict(fields,expected_version=version,model=model)).raise_for_status()
+                        config=Production(ProjectStore(root)).model_config("assets")
+                        director.ask(config,"analyse",{},[("video",paths[version])],episode_scan.EpisodeScan)
+                    director.ask(config,"analyse",{},[("video",paths[1])],episode_scan.EpisodeScan)
+                finally:
+                    project_scope.reset(token)
+                self.assertEqual(requests,list(zip(("first-model","second-model","second-model"),urls)))
+                cos.put_object.assert_called_once()
+                uploaded=cos.put_object.call_args.kwargs
+                params={key:uploaded[key] for key in ("Bucket","Key")}
+                self.assertIn(f"/analysis-videos/{project}/",params["Key"])
+                self.assertEqual(cos.head_object.call_count,3)
+                self.assertTrue(all(call.kwargs==params for call in cos.head_object.call_args_list))
+                self.assertTrue(all(call.kwargs==dict(Params=params,ExpiresIn=3600)
+                                    for call in cos.generate_presigned_url.call_args_list))
+                cos.delete_object.assert_not_called()
+                self.assertEqual(client.delete(endpoint).status_code,204)
+                cos.delete_object.assert_called_once_with(**params)
+                self.assertFalse((root/"analysis-uploads"/project).exists())
+
     def test_video_retries_missing_or_out_of_range_asset_time_with_same_video(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -203,6 +639,36 @@ class ModelUsageTest(TestCase):
             self.assertEqual(len(sent),3)
             self.assertTrue(all([piece["type"] for piece in request]==["text","text","video_url"] for request in sent))
             self.assertTrue(all("出场秒数" in json.loads(parts[0]["text"])["previous_schema_validation"] for parts in sent[1:]))
+
+    def test_video_read_timeout_retries_once_with_the_same_request_and_storage_url(self):
+        for repeated_timeout in (False,True):
+            with self.subTest(repeated_timeout=repeated_timeout),TemporaryDirectory() as tmp:
+                video=Path(tmp)/"source.mp4"
+                with video.open("wb") as file:
+                    file.truncate(7_500_000)
+                config=LLMConfig(protocol="chat_completions",base_url="https://example.test",model="test",api_key="test",version=1)
+                config._video_urls=Mock(return_value=nullcontext({video:"https://storage.example/episode.mp4?signed=one"}))
+                sent=[]
+
+                def reply(request):
+                    sent.append(json.loads(request.content))
+                    if len(sent)==1 or repeated_timeout:
+                        raise httpx.ReadTimeout("video response timed out",request=request)
+                    return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model="test",
+                        choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content='{"assets":[],"beats":[]}'))]))
+
+                with patch("video_studio.llm_usage.sleep"),patch("video_studio.director.OpenAI",side_effect=lambda **kw:
+                    OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
+                    if repeated_timeout:
+                        with self.assertRaises(ModelFailure) as caught:
+                            director.ask(config,"analyse",{},[("video",video)],episode_scan.EpisodeScan)
+                        self.assertEqual(caught.exception.diagnostic["read_timeout_retries"],1)
+                        self.assertEqual(caught.exception.diagnostic["category"],"read_timeout")
+                    else:
+                        self.assertEqual(director.ask(config,"analyse",{},[("video",video)],episode_scan.EpisodeScan).assets,[])
+                config._video_urls.assert_called_once_with([video])
+                self.assertEqual(len(sent),2)
+                self.assertEqual(sent[0],sent[1])
 
     def test_video_timeline_interval_binds_locally_across_shots(self):
         run=dict(id=str(uuid4()),agent=dict(assets=[]),episodes=[])

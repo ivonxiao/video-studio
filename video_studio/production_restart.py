@@ -58,9 +58,9 @@ def clear_inventory(run, selected):
                         "video_batch_size", "video_retries", "video_checkpoint_schema", "story_segments"):
                 ep.pop(key, None)
     for key in ("image_profile", "image_failure", "last_redraw_image", "redraw_waiting_ids",
-                "redraw_batch_ids", "redraw_queue", "dialogue_plan_pending", "background_error",
+                "redraw_batch_ids", "redraw_queue", "asset_image_batch", "dialogue_plan_pending", "background_error",
                 "evidence_reparse", "evidence_reparse_result", "episode_reparse_result", "character_names",
-                "character_names_applied", "character_names_pending"):
+                "character_names_applied", "character_names_pending", "character_recheck_result", "character_auto_pending"):
         run.pop(key, None)
     board = run["board"]
     board.update(released=False, images={})

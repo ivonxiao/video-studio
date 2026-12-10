@@ -71,6 +71,7 @@ class ModelProfiles:
         config = LLMConfig(**{k: row[k] for k in FIELDS}, **json.loads(row["options"]),
                            api_key=self.cipher().decrypt(bytes(row["secret"])).decode())
         config._ledger = self.ledger
+        config._profile_id = row["id"]
         return config
 
     def catalogue(self, conn):
@@ -96,6 +97,8 @@ class ModelProfiles:
         config = LLMConfig(version=edit.expected_version + 1, protocol=edit.protocol,
                            base_url=edit.base_url, model=edit.model, **edit.options(), api_key=SecretStr(key))
         config._ledger = self.ledger
+        if row and (row["protocol"],row["base_url"],row["model"])==(config.protocol,config.base_url,config.model):
+            config._profile_id = row["id"]
         return config
 
     def selected_row(self, conn, edit, routing):

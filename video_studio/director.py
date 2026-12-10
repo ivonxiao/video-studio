@@ -1,6 +1,7 @@
 """Evidence-based asset planning and review for one market edition."""
 import base64
 import json
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
@@ -10,7 +11,7 @@ from openai import OpenAI, OpenAIError
 from openai.lib._parsing._responses import type_to_text_format_param
 from pydantic import Field, ValidationError, field_validator
 from . import visual_inventory
-from . import asset_discovery, render_media as media, storyboard
+from . import asset_discovery, asset_merge, render_media as media, storyboard
 from .llm import MODEL_READ_TIMEOUT_SECONDS
 from .llm_usage import SCHEMA_REPAIR_INSTRUCTION, request_with_retries
 from .domain import StrictModel
@@ -20,6 +21,8 @@ from .model_errors import ModelFailure, diagnostic, safe_text
 
 LABELS = {"characters":"角色", "settings":"场景", "props":"道具"}
 BATCH = 12
+VIDEO_DATA_URI_PREFIX = "data:video/mp4;base64,"
+INLINE_VIDEO_LIMIT_BYTES = 10_000_000
 
 
 class Annotation(StrictModel):
@@ -36,30 +39,45 @@ class Annotation(StrictModel):
 DEFAULT_ATTEMPTS = 3
 
 
+class AutoCharacterReview(StrictModel):
+    attempts_per_pair: int = Field(default=2,ge=2,le=6)
+    total_attempts: int = Field(default=12,ge=0,le=100)
+
+
 class AgentCommand(StrictModel):
-    action: Literal["plan","execute","release","read_source_shots","confirm_storyboard","regenerate_episode","accept_episode","deliver","resolve","looks","annotate","investigate","policy","omit_candidate","reparse_candidates","reparse_episodes","analyze_background","restart_inventory","restart_storyboard","localize_character_names"]
+    action: Literal["plan","execute","release","read_source_shots","confirm_storyboard","regenerate_episode","accept_episode","deliver","resolve","looks","annotate","investigate","policy","omit_candidate","reparse_candidates","reparse_episodes","analyze_background","restart_inventory","restart_storyboard","localize_character_names","merge_characters","reassign_appearances","review_characters","accept_character_review","auto_review_characters"]
     reset_downstream: bool = False
     max_attempts: int = Field(default=DEFAULT_ATTEMPTS, ge=1, le=10)
+    asset_merge_request_limit: int | None = Field(default=None,ge=0,le=asset_merge.MAX_REVIEW_REQUEST_LIMIT)
     auto_video_reworks: int = Field(default=0, ge=0, le=10)
     revision: int = Field(ge=0)
     issue: int | None = Field(default=None,ge=0)
     target: str = Field(default="",max_length=72)
+    source: UUID | None = None
+    appearance_rows: list[int] = Field(default_factory=list)
     new_look: str = Field(default="",max_length=48)
     vision: Literal[True] = True
     brief: str = Field(default="",max_length=500)
     annotation: Annotation | None = None
     candidate: str | None = Field(default=None,max_length=160)
     episode_ids: list[UUID] = Field(default_factory=list)
+    auto_character_review: AutoCharacterReview | None = None
 
 
 class Commission(StrictModel):
     max_attempts: int = Field(default=DEFAULT_ATTEMPTS, ge=1, le=10)
+    asset_merge_request_limit: int = Field(default=asset_merge.REVIEW_REQUEST_LIMIT,ge=0,le=asset_merge.MAX_REVIEW_REQUEST_LIMIT)
     vision: Literal[True] = True
     brief: str = Field(default="",max_length=500)
+    auto_character_review: AutoCharacterReview = Field(default_factory=AutoCharacterReview)
 
 
-def new_commission(vision,brief,max_attempts=DEFAULT_ATTEMPTS):
+def new_commission(vision,brief,max_attempts=DEFAULT_ATTEMPTS,*,auto_character_review=None,asset_merge_request_limit=None):
     agent=dict(max_attempts=max_attempts,phase="planning",vision=vision,brief=brief.strip(),assets=[],decisions=[],processed=0,events=[])
+    if auto_character_review is not None:
+        agent["auto_character_review"]=auto_character_review
+    if asset_merge_request_limit is not None:
+        agent["asset_merge_request_limit"]=asset_merge_request_limit
     record(agent,"已接手整剧，正在编制资产计划。")
     return agent
 
@@ -191,24 +209,38 @@ def annotate(run,folder,cmd,*,recovered=False):
 
 
 def ask(config, instructions, context, pictures, schema):
-    stage={"LocalizedCast":"角色人名本地化","DialogueNames":"对白人名本地化","LocalizedNameDialogue":"本地化姓名与对白用语","DialogueFit":"目标语言对白时长适配","SourceShots":"原片逐镜动作与拍摄解析","StoryBackground":"分集剧情背景补析","AssetDesigns":"目标市场资产设计","MergeDecision":"跨集资产疑点核查","EpisodeScan":"分集视频资产识别","PendingScan":"待定位资产重新解析","Scan":"全剧资产解析","Translation":"目标语言台词翻译",
-           "AssetDecision":"资产疑点核查","ColorReading":"视觉连接测试"}.get(schema.__name__,"模型分析")
+    stage={"LocalizedCast":"角色人名本地化","DialogueNames":"对白人名本地化","LocalizedNameDialogue":"本地化姓名与对白用语","DialogueFit":"目标语言对白时长适配","SourceShots":"原片逐镜动作与拍摄解析","StoryBackground":"分集剧情背景补析","AssetDesigns":"目标市场资产设计","MergeDecision":asset_merge.REVIEW_STAGE,"EpisodeScan":"分集视频资产识别","PendingScan":"待定位资产重新解析","Scan":"全剧资产解析","Translation":"目标语言台词翻译",
+           "CharacterRecheck":"角色归属复核","AssetDecision":"资产疑点核查","ColorReading":"视觉连接测试"}.get(schema.__name__,"模型分析")
     if schema.__name__=="PhotoReading":
         stage="原片照片道具人物识别"
     if schema is visual_inventory.Scan and context.get("scan_phase")=="verification":
         stage="镜头静帧补查"
 
-    def request(receipt,guidance):
-        data=dict(context,previous_schema_validation=guidance) if guidance else context
-        prompt=instructions+SCHEMA_REPAIR_INSTRUCTION if guidance else instructions
-        return _ask(config,prompt,data,pictures,schema,stage,receipt)
-    return request_with_retries(config,stage,request,retry_server=True)
+    videos=dict.fromkeys(path for _,path in pictures if path.suffix==".mp4")
+    inline={}
+    remote=[]
+    for path in videos:
+        size=path.stat().st_size
+        encoded_size=len(VIDEO_DATA_URI_PREFIX)+4*((size+2)//3)
+        if encoded_size<INLINE_VIDEO_LIMIT_BYTES:
+            inline[path]=VIDEO_DATA_URI_PREFIX+base64.b64encode(path.read_bytes()).decode("ascii")
+        else:
+            remote.append(path)
+    if remote and config._video_urls is None:
+        raise ServiceFailure("视频识别需要配置腾讯云 COS，以生成原片的 HTTPS 地址。")
+    with config._video_urls(remote) if remote else nullcontext({}) as uploaded:
+        video_urls={**inline,**uploaded}
+        def request(receipt,guidance):
+            data=dict(context,previous_schema_validation=guidance) if guidance else context
+            prompt=instructions+SCHEMA_REPAIR_INSTRUCTION if guidance else instructions
+            return _ask(config,prompt,data,pictures,schema,stage,receipt,video_urls)
+        return request_with_retries(config,stage,request,retry_server=True,retry_read_timeout=schema.__name__=="EpisodeScan")
 
 
-def _ask(config,instructions,context,pictures,schema,stage,receipt):
+def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
     def part(picture,responses):
         if picture.suffix==".mp4":
-            url="data:video/mp4;base64,"+base64.b64encode(picture.read_bytes()).decode()
+            url=video_urls[picture]
             if responses:return {"type":"input_video","video_url":url,"fps":1}
             return {"type":"video_url","video_url":{"url":url,"fps":1}}
         if responses:return {"type":"input_image","image_url":uri(picture),"detail":"high"}
@@ -310,6 +342,11 @@ def probe_vision(config):
                    {},[("视觉连接测试图",path)],ColorReading)
     if answer.colors!=order:
         raise ServiceFailure("模型未正确识别测试图，请确认模型支持图片输入和结构化输出。")
+
+
+def evidence_requires_review(agent, issue):
+    # Video scans retain per-appearance uncertainty for later shot analysis.
+    return not issue.get("resolved") and (agent.get("scan_mode") != "video" or bool(issue.get("type")))
 
 
 def resolve_asset(agent,issue,catalog,key,reason):

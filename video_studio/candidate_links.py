@@ -1,7 +1,7 @@
 """Link pending video detections to confirmed sightings without adding inferred frames."""
 from collections import defaultdict
 
-from .asset_merge import GENERIC_LABELS, active_id, normalized, overlap, terms
+from .asset_merge import active_id, normalized, overlap, terms
 from .render_media import FPS
 
 
@@ -15,10 +15,11 @@ def nearby_evidence(item, sighting):
 def compatible_name(item, asset, same_shot):
     actor, separator, look = item["name"].replace("／", "/").partition("/")
     owner, _, wardrobe = asset["name"].replace("／", "/").partition("/")
-    if bool(separator) != bool(asset.get("parent")) or normalized(actor) != normalized(owner):
+    actor=normalized(actor)
+    if not actor or bool(separator) != bool(asset.get("parent")) or actor != normalized(owner):
         return False
     if not separator:
-        return normalized(actor) not in GENERIC_LABELS
+        return same_shot
     look = normalized(look).removesuffix("造型")
     wardrobe = normalized(wardrobe).removesuffix("造型")
     if not look or not wardrobe:

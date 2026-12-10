@@ -2,6 +2,7 @@
 import re
 from json import JSONDecodeError
 
+from httpx import ReadTimeout
 from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError
 from pydantic import ValidationError
 
@@ -81,7 +82,8 @@ def diagnostic(exc, config, stage, images):
         return fail(f'模型接口返回 HTTP {status}',text(body.get('message')) or code or '接口未提供错误说明。',
                     hint,http_status=status,code=code,request_id=text(request_id))
     if isinstance(exc,APITimeoutError):
-        return fail('模型请求超时','等待接口响应超过本次请求的超时限制。','请检查服务响应速度，然后从断点继续。')
+        extra=dict(category='read_timeout') if isinstance(exc.__cause__,ReadTimeout) else {}
+        return fail('模型请求超时','等待接口响应超过本次请求的超时限制。','请检查服务响应速度，然后从断点继续。',**extra)
     if isinstance(exc,APIConnectionError):
         return fail('模型连接失败','客户端未收到 HTTP 响应。','请检查接口地址、网络和代理设置。')
     if isinstance(exc,ValidationError):

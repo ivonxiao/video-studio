@@ -1,10 +1,17 @@
 """Ask the asset model to turn story evidence into versioned local design briefs."""
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
+from contextvars import copy_context
 from typing import Annotated
 
 from babel import Locale
 from pydantic import Field, StringConstraints, ValidationInfo, model_validator
 
 from .domain import StrictModel
+
+DESIGN_BATCH_SIZE=5
+DESIGN_CONCURRENCY=3
 
 
 def market_label(country):
@@ -19,13 +26,29 @@ class PropInscription(StrictModel):
 
 class AssetDesign(StrictModel):
     asset_id: str
-    design: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=480)]
+    design: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=600)]
     continuity: str = Field(max_length=300)
     inscriptions: list[PropInscription] = Field(default_factory=list,max_length=12)
 
 
 class AssetDesigns(StrictModel):
     designs: list[AssetDesign]
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_echoed_kind(cls, data, info: ValidationInfo):
+        if not isinstance(data,dict) or not isinstance(data.get("designs"),list) or not info.context:
+            return data
+        requested={row["asset_id"]:row.get("kind") for row in info.context["assets"]}
+        designs=[]
+        for row in data["designs"]:
+            if isinstance(row,dict):
+                key,kind=row.get("asset_id"),row.get("kind")
+                if isinstance(key,str) and isinstance(kind,str) and kind==requested.get(key):
+                    row=dict(row)
+                    del row["kind"]
+            designs.append(row)
+        return dict(data,designs=designs)
 
     @model_validator(mode="after")
     def cover_requested_assets(self, info: ValidationInfo):
@@ -56,9 +79,13 @@ DESIGN_GUIDE = (
     "life stage and build. Avoid resemblance to original performers, previous casts or celebrities. Make different "
     "performers recognizable at shot scale while keeping believable family resemblance where established. "
     "For a wardrobe, design the full localized outfit for the occasion while keeping the approved performer. "
-    "For a location, design the architecture, finish, furnishings, lighting and decor for local use. Keep entrances, "
-    "routes, landmarks and spatial relationships that matter to the action. For a prop, design its shape, "
+    "For a location, write design and continuity for a completely unoccupied set. Describe architecture, finishes, "
+    "furnishings, lighting and decor. Use the original action to infer required entrances, routes, clear floor space "
+    "and landmarks. Express those requirements as spatial features. Omit all people, actions, reflected figures "
+    "and portraits from the location design, even when the scene evidence mentions them. For a prop, design its shape, "
     "construction, materials, graphics or packaging for local use. Preserve its practical function and clues. "
+    "Describe a single physical prop on its own in both design and continuity. Use how it is held, worn or passed "
+    "only to establish its shape, scale, condition and function. Omit holders, hands, people and surrounding action. "
     "Prop surfaces are blank by default. Never invent an address, note, title, signature, stamp, labels, or "
     "decorative writing to suggest local origin. Inclusion requires explicit evidence of story-critical visible "
     "text or an explicit user request. Put only approved prop text in inscriptions, with the exact evidence quote "
@@ -67,7 +94,8 @@ DESIGN_GUIDE = (
     "The prop label, the function of a prop, plot dialogue and previously generated designs are not proof "
     "of writing on its surface. Keep all proposed prop text out of design and continuity. For a "
     "photo prop, design the physical print and localize its depicted setting and wardrobe, keeping each pictured "
-    "person's stated age, pose and required evidence. Use other localized designs for shared story continuity and "
+    "person's stated age, pose and required evidence. Include only the documented, story-relevant subjects inside "
+    "the physical picture. Keep the area around the prop empty. Use other localized designs for shared story continuity and "
     "distinction between assets. Use any previous design only to identify features to change on this redraw. "
     "Honor the applicable project art direction and per-asset revision."
 )
@@ -85,13 +113,16 @@ def source_facts(item, catalog):
     return dict(label=item["name"],description=item.get("note",""),evidence=record.get("reason",""))
 
 
-def prepare_asset_designs(manager,run,folder,items):
+def prepare_asset_designs(manager,run,folder,items,*,on_ready=None,waiting=nullcontext):
     from . import director, photo_props, storyboard, story_context
     from .llm_usage import check_run_active
 
     candidates=[item for item in items if item["kind"]!="shot" and not item.get("submitting")
                 and not current_design(item) and not (folder/("image-result-"+item["version"]+".bin")).is_file()]
     if not candidates or manager.settings().public_llm() is None:
+        if on_ready:
+            for item in items:
+                on_ready(item)
         return
     images=run["board"]["images"]
     catalog={a["candidate"]:a for a in run.get("agent",{}).get("assets",[])}
@@ -125,21 +156,57 @@ def prepare_asset_designs(manager,run,folder,items):
             row["inscription_evidence"]=[text for text in (source["description"],source["evidence"],source.get("photo"),
                                                            direction,revision) if text]
         rows.append(row)
+    requested={row["asset_id"] for row in rows}
+    ready=deque(item for item in items if on_ready and item["id"] not in requested)
     if not rows:
+        for item in ready:
+            on_ready(item)
         return
-
     config=manager.model_config("assets")
-    for start in range(0,len(rows),5):
-        check_run_active()
-        group=rows[start:start+5]
+    groups=deque(rows[start:start+DESIGN_BATCH_SIZE] for start in range(0,len(rows),DESIGN_BATCH_SIZE))
+
+    def request(pool,group):
         kinds={by_id[row["asset_id"]]["kind"] for row in group}
         established=[dict(asset_id=key,kind=item["kind"],design=plan["design"])
                      for key,item in images.items() if item.get("kind") in kinds and (plan:=current_design(item))]
-        briefs=director.ask(config,DESIGN_GUIDE,dict(target_market=market_label(run["country"]),
-                            target_country=run["country"],visible_language=run["locale"],assets=group,
-                            established_designs=established[-24:]),[],AssetDesigns)
+        context=dict(target_market=market_label(run["country"]),target_country=run["country"],
+                     visible_language=run["locale"],assets=group,established_designs=established[-24:])
+        return pool.submit(copy_context().run,director.ask,config,DESIGN_GUIDE,context,[],AssetDesigns)
+
+    def save_designs(briefs):
         for brief in briefs.designs:
             item=by_id[brief.asset_id]
             item["localized_design"]=dict(version=item["version"],design=brief.design,continuity=brief.continuity,
                                           inscriptions=[entry.model_dump() for entry in brief.inscriptions])
+            if on_ready:
+                ready.append(item)
         manager.save(run)
+
+    # Workers read request snapshots. Only the caller saves results and submits images.
+    with ThreadPoolExecutor(max_workers=DESIGN_CONCURRENCY) as pool:
+        active=set()
+        try:
+            while groups or active or ready:
+                check_run_active()
+                while groups and len(active)<DESIGN_CONCURRENCY:
+                    active.add(request(pool,groups.popleft()))
+                if ready:
+                    on_ready(ready.popleft())
+                finished={future for future in active if future.done()}
+                if active and not finished and not ready:
+                    with waiting():
+                        finished,_=wait(active,return_when=FIRST_COMPLETED)
+                for future in finished:
+                    active.remove(future)
+                    save_designs(future.result())
+        except Exception:
+            for future in active:
+                future.cancel()
+            for future in active:
+                try:
+                    with waiting():
+                        briefs=future.result()
+                except Exception:
+                    continue
+                save_designs(briefs)
+            raise

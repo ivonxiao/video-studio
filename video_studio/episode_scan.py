@@ -17,7 +17,6 @@ from . import render_media as media
 from . import visual_inventory as vi, story_context
 from .inventory_fields import InventoryFields
 from .model_errors import ModelFailure
-from .render_services import ServiceFailure
 
 EPISODE_CONCURRENCY = 3
 
@@ -26,6 +25,7 @@ class Visible(InventoryFields):
     key: str
     evidence_seconds: float | None = Field(default=None,ge=0,allow_inf_nan=False)
     box: vi.EvidenceBox | None = None
+    uncertain: bool | None = None
 
     @field_validator("box",mode="before")
     @classmethod
@@ -128,6 +128,13 @@ class EpisodeScan(InventoryFields):
 
 PROMPT="""Identify the story-relevant characters, distinct costumes, sets and props in the supplied video.
 In assets, describe each asset once. Use new: IDs for new assets and reuse a catalogue ID when appropriate.
+Use a character's name when the original story establishes it. Otherwise use a distinctive label based on
+what the clip shows. Avoid generic protagonist labels and invented names or narrative roles.
+Set story_identity only when dialogue or source text explicitly establishes a character's name and the
+surrounding shots or action clearly connect it to the person on screen. Use the most complete established
+name and cite the naming clue and the connection in evidence. A mention of someone off-screen, a generic
+description, or a resemblance alone is insufficient. Use the same established identity across viewpoints
+and wardrobe changes. Use null when the name is unknown.
 For every character entry give the character identity ID, distinct look ID and a descriptive look name. Preserve clues and inscriptions.
 For each character give identity_design with the supported age range, occupation and narrative role, separately from clothing. Do not invent source observations.
 In beats, describe the timeline of significant appearances and changes in wardrobe, action or ownership.
@@ -143,7 +150,12 @@ In beats.visible, provide evidence_seconds for the specific appearance when it d
 A timeline boundary is often a cut or a reaction shot. For a character use a frame with the face and
 correct outfit visible. Give evidence_seconds with sub-second precision when possible.
 The optional box applies only at its evidence_seconds. Use null when the crop is uncertain.
-Use doubt for uncertainty about identity, wardrobe or time.
+Use the surrounding shots, dialogue and continuity to resolve identity and wardrobe before marking uncertain.
+Include side and back views in visible when continuous action, wardrobe, position and dialogue support the
+same on-screen character. Reuse the established look ID when clothing stays the same. If only a specific
+appearance remains unclear, set uncertain on that visible item instead of marking all sightings uncertain.
+Use doubt only for a remaining ambiguity about asset identity, wardrobe or timing. Do not repeat routine visibility
+limitations or subtitle text as doubts.
 Keep action notes and descriptions short and in Chinese. Describe the visible evidence and avoid guesses."""+"\n"+vi.BOX_INSTRUCTIONS+"\n"+vi.SOURCE_MONEY_INSTRUCTIONS+"\n"+vi.SCAN_RULE+"\n"+vi.CASTING_OBSERVATIONS+"\n"+vi.PHOTO_GUIDE+"\n"+vi.SET_PROP_EVIDENCE+"\n"+story_context.GUIDE
 
 
@@ -157,7 +169,7 @@ def apply_episode(run,ep,start,end,result,folder,*,scope=None):
             return token
         return "new:"+uuid5(NAMESPACE_OID,token).hex
 
-    def observation_for(asset,box):
+    def observation_for(asset,box,uncertain=None):
         if not asset or asset.kind=="characters" and not (asset.look and asset.look_name.strip()):
             return None
         identity,look=local_token(asset.identity),local_token(asset.look)
@@ -168,6 +180,8 @@ def apply_episode(run,ep,start,end,result,folder,*,scope=None):
                     or (not wardrobe and not look.startswith("new:"))))):
             return None
         fields=asset.model_dump(exclude={"evidence_seconds","evidence_box"})
+        if uncertain is not None:
+            fields["uncertain"]=uncertain
         return vi.Observation.model_validate(dict(fields,identity=identity,look=look,box=box))
 
     clips=ep["clips"]
@@ -204,7 +218,7 @@ def apply_episode(run,ep,start,end,result,folder,*,scope=None):
             elif not evidence_box and seconds==asset.evidence_seconds:
                 evidence_box=asset.evidence_box
             evidence_frame=(shot_starts[0]+int(seconds*media.FPS) if seconds is not None and seconds<duration else None)
-            observation=observation_for(asset,evidence_box if evidence_frame==frame else None)
+            observation=observation_for(asset,evidence_box if evidence_frame==frame else None,item.uncertain)
             if observation is None:
                 continue
             grounded.add(key)
@@ -287,16 +301,14 @@ def video_span(ep,start,limit):
 @contextmanager
 def video_input(folder,ep,start,end,first,duration):
     source=folder/ep["id"]/"source.mp4"
+    if start==0 and end==len(ep["clips"]):
+        yield source
+        return
     with TemporaryDirectory(dir=folder) as tmp:
-        video=source
-        if start or end<len(ep["clips"]) or source.stat().st_size>28_000_000:
-            video=Path(tmp)/"segment.mp4"
-            bitrate=min(800000,max(24000,int(23_000_000*8/duration)-48000))
-            media.ffmpeg(["-ss",str(first/media.FPS),"-i",str(source),"-t",str(duration),"-vf",
-                "scale='min(960,iw)':-2","-c:v","libx264","-b:v",str(bitrate),"-maxrate",str(bitrate),
-                "-bufsize",str(2*bitrate),"-c:a","aac","-b:a","48k"],video)
-        if video.stat().st_size>40_000_000:
-            raise ServiceFailure("视频段超过接口大小上限，请检查分镜或视频输入配置")
+        video=Path(tmp)/"segment.mp4"
+        media.ffmpeg(["-ss",str(first/media.FPS),"-i",str(source),"-t",str(duration),
+                      "-map","0:V:0","-map","0:a:0?","-c:v","libx264","-preset","veryfast","-crf","18",
+                      "-c:a","aac","-b:a","192k"],video)
         yield video
 
 

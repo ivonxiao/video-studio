@@ -90,7 +90,7 @@ class AgentTest(TestCase):
                 make_source(source,False)
                 client.put(project+"/videos/"+eid,params={"filename":"s.mp4"},content=source.read_bytes()).raise_for_status()
                 path=project+"/productions"
-                first=client.post(path,json={"vision":True,"brief":"保留制服"}).raise_for_status().json()
+                first=client.post(path,json={"vision":True,"brief":"保留制服","asset_merge_request_limit":120}).raise_for_status().json()
                 retry=client.post(path,json={"vision":True}).raise_for_status().json()
                 self.assertEqual(first["id"],retry["id"])
                 import time
@@ -100,11 +100,119 @@ class AgentTest(TestCase):
                     time.sleep(.05)
                 self.assertEqual(run["state"],"needs_model")
                 self.assertEqual(run["agent"]["brief"],"保留制服")
+                self.assertEqual(run["agent"]["asset_merge_request_limit"],120)
                 url=path+"/"+run["id"]+"/agent"
                 result=client.post(url,json=dict(action="policy",revision=run["board"]["revision"],max_attempts=2)).raise_for_status().json()
                 self.assertEqual(result["agent"]["max_attempts"],2)
+                self.assertEqual(result["agent"]["asset_merge_request_limit"],120)
                 self.assertEqual(result["state"],"needs_model")
                 self.assertEqual(client.post(url,json=dict(action="policy",revision=run["board"]["revision"],max_attempts=5)).status_code,409)
+                revision=result["board"]["revision"]
+                self.assertEqual(client.post(url,json=dict(action="policy",revision=revision,asset_merge_request_limit=1001)).status_code,422)
+                adjusted=client.post(url,json=dict(action="policy",revision=revision,asset_merge_request_limit=0)).raise_for_status().json()
+                self.assertEqual(adjusted["agent"]["asset_merge_request_limit"],0)
+                self.assertEqual(adjusted["agent"]["max_attempts"],2)
+
+    def test_asset_image_queue_parallelizes_redraws_and_accepts_requests_during_initial_generation(self):
+        import httpx
+        import json
+        from time import monotonic, sleep
+
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            pid,rid,eid=[str(uuid4()) for _ in range(3)]
+            items=[dict(id=str(uuid4()),name=f"独立道具 {i}",kind="props",version=str(uuid4()),
+                        episode=eid,index=0,refs=[],note="剧情中的独立物件",status="pending") for i in range(4)]
+            for item in items:
+                item["localized_design"]=dict(version=item["version"],design=item["name"],continuity="",inscriptions=[])
+            items[-1]["status"]="ready"
+            ids=[item["id"] for item in items]
+            run=dict(id=rid,project_id=pid,state="design",pipeline="native_av",country="US",locale="en-US",
+                     video_family="seedance-2.0",art_direction={},agent=dict(phase="art",assets=[],events=[]),
+                     episodes=[dict(id=eid,position=1,width=720,height=1280,audio=False,clips=[dict(start=0,frames=60)])],
+                     board=dict(revision=0,shared=True,released=False,images={item["id"]:item for item in items}))
+            client.post("/api/projects",json=dict(id=pid,title="图片队列测试")).raise_for_status()
+            client.patch("/api/production/services",json=dict(ark_key="test",seedream_model="image-test")).raise_for_status()
+            client.put("/api/llm",json=dict(expected_version=0,protocol="chat_completions",base_url="https://example.test",
+                model="test-design",api_key="test")).raise_for_status()
+            with ProjectStore(Path(tmp)).connect() as conn:
+                conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"image-queue","design",json.dumps(run)))
+            route=f"/api/projects/{pid}/productions"
+            base=f"{route}/{rid}"
+            services=TestServices()
+            initial_ready,redraw_started,redraw_ready=Event(),Event(),Event()
+            release_initial,release_redraw=Event(),Event()
+            lock=Lock()
+            requests={False:[],True:[]}
+            timed_out=set()
+
+            def make_image(source,approved,prompt,size,dest):
+                redo="Specific revision for this image:" in prompt
+                with lock:
+                    requests[redo].append(dest.name)
+                    if redo:
+                        redraw_started.set()
+                    if len(requests[redo])==3:
+                        (redraw_ready if redo else initial_ready).set()
+                self.assertTrue((release_redraw if redo else release_initial).wait(8))
+                if redo and "独立道具 3" in prompt and dest.name not in timed_out:
+                    timed_out.add(dest.name)
+                    raise httpx.ReadTimeout("missing image response")
+                dest.write_bytes(b"rendered image")
+
+            def ask(_config,_instructions,context,_images,schema):
+                return schema(designs=[dict(asset_id=row["asset_id"],design=row["source"]["label"],continuity="")
+                                       for row in context["assets"]])
+
+            def current():
+                return client.get(route).raise_for_status().json()[0]
+
+            def redraw(index):
+                version=current()
+                item=version["board"]["images"][ids[index]]
+                return client.post(base+"/design",json=dict(action="redraw",revision=version["board"]["revision"],
+                    image_id=item["id"],image_version=item["version"],note="局部修改"))
+
+            with patch("video_studio.director.ask",side_effect=ask), \
+                    patch.object(Production,"media_services",return_value=services), \
+                    patch.object(services,"image",side_effect=make_image):
+                client.post(base+"/agent",json=dict(action="execute",revision=0)).raise_for_status()
+                try:
+                    self.assertTrue(initial_ready.wait(5))
+                    self.assertCountEqual(current()["generating_asset_ids"],ids[:3])
+                    queued=redraw(3).raise_for_status().json()
+                    self.assertEqual(queued["queued_redraw_ids"],[ids[3]])
+                    self.assertEqual(redraw(3).status_code,409)
+                    release_initial.set()
+                    self.assertTrue(redraw_started.wait(5))
+                    redraw(0).raise_for_status()
+                    redraw(1).raise_for_status()
+                    self.assertTrue(redraw_ready.wait(5))
+                    self.assertCountEqual(current()["generating_asset_ids"],[ids[3],ids[0],ids[1]])
+                finally:
+                    release_initial.set()
+                    release_redraw.set()
+
+                def settled():
+                    deadline=monotonic()+6
+                    while monotonic()<deadline and current()["state"] in {"queued","running"}:
+                        sleep(.05)
+                    return current()
+
+                uncertain=settled()
+                self.assertEqual(uncertain["state"],"uncertain",uncertain.get("note"))
+                self.assertEqual(uncertain["generating_asset_ids"],[ids[3]])
+                self.assertEqual(uncertain["board"]["images"][ids[3]]["version"],items[3]["version"])
+                self.assertEqual([len(reqs) for reqs in requests.values()],[3,3])
+                client.post(base+"/resume",json=dict(resubmit=True)).raise_for_status()
+                final=settled()
+                self.assertEqual(final["state"],"design",final.get("note"))
+                self.assertEqual(final["queued_redraw_ids"],[])
+                self.assertEqual(final["active_redraw_ids"],[])
+                self.assertEqual([len(reqs) for reqs in requests.values()],[3,4])
+                self.assertEqual(requests[True].count(next(iter(timed_out))),2)
+                for key in (ids[0],ids[1],ids[3]):
+                    self.assertEqual(final["board"]["images"][key]["redraw_status"]["state"],"completed")
 
     def test_model_later_two_looks_and_single_series_release(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
@@ -132,7 +240,8 @@ class AgentTest(TestCase):
                     return client.post(base+"/agent",json={"action":action,"revision":run["board"]["revision"],**kw}).raise_for_status()
                 self.assertEqual(client.post(path,json={"vision":False}).status_code,422)
                 wait("needs_model")
-                edit={"expected_version":0,"protocol":"chat_completions","base_url":"http://localhost:7070/v1","model":"mock-vision","api_key":"test"}
+                edit={"expected_version":0,"protocol":"chat_completions","base_url":"http://localhost:7070/v1",
+                      "model":"mock-vision","api_key":"test","inventory_mode":"frames"}
                 client.put("/api/llm",json=edit).raise_for_status()
                 self.assertNotIn("api_key",client.get("/api/llm").json())
                 services_path="/api/production/services"
@@ -176,7 +285,9 @@ class AgentTest(TestCase):
                                     ids.get("医生／"+outfit,"new:uniform" if uniform else "new:casual"),outfit)]
                     return Scan(frames=[dict(frame=f["frame"],staging="医生转向病人",unresolved="标签模糊" if not ids and f["frame"]==0 else "",
                         observations=observations(f)) for f in context["frames"]])
-                with patch("video_studio.director.ask",side_effect=ask) as model,patch("video_studio.productions.MediaServices",side_effect=media_services):
+                with patch("video_studio.director.ask",side_effect=ask) as model, \
+                        patch("video_studio.productions.MediaServices",side_effect=media_services), \
+                        patch("video_studio.image_work.IMAGE_CONCURRENCY",1):
                     client.post(base+"/resume",json={}).raise_for_status()
                     run=wait("design")
                     self.assertEqual(len(run["agent"]["issues"][0]["attempts"]),3)

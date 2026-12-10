@@ -8,7 +8,7 @@ from uuid import UUID
 import httpx
 from openai import OpenAI
 from openai.lib._parsing._responses import type_to_text_format_param
-from pydantic import Field, PrivateAttr, SecretStr, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 
 from .llm_usage import SCHEMA_REPAIR_INSTRUCTION, request_with_retries
 from .domain import Content, Decision, Market, RevisionRequest, StrictModel, decision_context
@@ -20,9 +20,15 @@ MODEL_READ_TIMEOUT_SECONDS = 600
 class ModelOptions(StrictModel):
     max_output_tokens: int = Field(default=8192, ge=1, le=1048576)
     input_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
+    cached_input_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     output_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     currency: Literal["CNY","USD"] = "CNY"
-    inventory_mode: Literal["auto","video","frames"] = "auto"
+    inventory_mode: Literal["video","frames"] = "video"
+
+    @field_validator("inventory_mode",mode="before")
+    @classmethod
+    def read_legacy_inventory_mode(cls,value):
+        return "video" if value=="auto" else value
 
     def options(self):
         return self.model_dump(include=set(ModelOptions.model_fields))
@@ -80,6 +86,8 @@ class LLMRoutingEdit(StrictModel):
 
 class LLMConfig(LLMFields):
     _ledger = PrivateAttr(default=None)
+    _profile_id = PrivateAttr(default=None)
+    _video_urls = PrivateAttr(default=None)
     version: int
     api_key: SecretStr
 

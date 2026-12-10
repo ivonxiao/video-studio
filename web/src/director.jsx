@@ -1,5 +1,6 @@
 import React,{useRef,useState} from 'react';
-import {AttemptReview} from './attempts.jsx';
+import {AttemptReview,defaultAutoReview} from './attempts.jsx';
+import CharacterReview from './character-review.jsx';
 import Storyboard,{ReferenceImage} from './storyboard.jsx';
 import {PreviewButton} from './image-preview.jsx';
 import {useRecentResult} from './result-notice.js';
@@ -77,6 +78,9 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
   const [confirmReparse,setConfirmReparse]=useState(false);
   const [selectEpisodes,setSelectEpisodes]=useState(false);
   const [episodesToReparse,setEpisodesToReparse]=useState([]);
+  const [characterReview,setCharacterReview]=useState(null);
+  const [characterResult,setCharacterResult]=useState(null);
+  const recentCharacterReview=useRecentResult(characterResult?.finishedAt);
   const reparseResult=run.evidence_reparse_result;
   const episodeReparseResult=run.episode_reparse_result;
   const recentReparse=useRecentResult(reparseResult?.finished_at);
@@ -96,9 +100,9 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
   const images=Object.values(board.images);
   if(!agent && images.length)return null;
   const base=path+'/'+run.id;
-  const command=(action,options={})=>act(base+'/agent',{action,revision:board.revision,...options});
+  const command=(action,options={},onError)=>act(base+'/agent',{action,revision:board.revision,...options},onError);
   const issues=agent?.issues || [];
-  const issueIndex=issues.findIndex(i=>!i.resolved);
+  const issueIndex=issues.findIndex(i=>i.requires_review);
   const issue=issues[issueIndex];
   const mergeIssue=issue?.type==='asset_merge';
   const boxIssue=issue?.type==='missing_box';
@@ -109,6 +113,13 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
   const ready=run.state==='design' && images.length>0 && images.every(i=>['approved','ready'].includes(i.status));
   const episodes=new Map(run.episodes.map(e=>[e.id,e]));
   const epMap=Object.fromEntries(run.episodes.map(e=>[e.id,e.position]));
+  const canEditCharacters=agent?.can_edit_characters &&
+    draft.filter(a=>a.kind==='characters'&&!a.parent).length>1;
+  const characterReviewPairs=canEditCharacters?agent.character_review_pairs||[]:[];
+  const autoSummary=agent?.auto_character_summary;
+  const autoSettings=agent?.auto_character_review||defaultAutoReview;
+  const modelReview=canEditCharacters?run.character_recheck_result:null;
+  const characterName=id=>draft.find(a=>a.candidate===id)?.name;
   const reparseCandidates=pendingAssets.filter(a=>a.pending_evidence);
   const reparseEpisodes=[...new Set(reparseCandidates.map(a=>epMap[a.episode]))].sort((a,b)=>a-b);
   const canReparseEpisodes=run.restart_options?.inventory;
@@ -183,8 +194,13 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
       description={episodeReparseResult.error?[episodeReparseResult.failure_location||(episodeReparseResult.interrupted_episode?'第 '+episodeReparseResult.interrupted_episode+' 集':''),episodeReparseResult.error].filter(Boolean).join(' · '):('新增 '+episodeReparseResult.added+' 项资产，补充 '+episodeReparseResult.appearances+' 条出场记录。')}/>}
     {agent && <><p>视觉模型分析 · {agent.phase==='planning'?planning+(agent.sample_count?' · '+agent.processed+' / '+agent.sample_count+' 帧':''):phaseLabels[agent.phase]}
       {agent.brief && ' · '+agent.brief}</p>
+      {run.character_auto_reviewing&&<Alert showIcon type="info" title="正在自动复核角色"
+        description={autoSummary?.current?
+          [characterName(autoSummary.current.source),characterName(autoSummary.current.target)].join('、')+
+            ' · 本组第 '+autoSummary.current.attempt+' 次 · 全剧 '+autoSummary.used+' / '+autoSettings.total_attempts+' 次':
+          '正在检查需要复核的角色。'}/>}
       {run.state==='needs_model' && <Alert type="info" title={run.note} action={<Space><Button type="link" onClick={()=>openModel(()=>act(base+'/resume',{}))}>连接模型</Button><Button onClick={()=>act(base+'/resume',{})}>连接后继续</Button></Space>}/>}
-      {agent.phase==='plan' && run.state==='design' && issue && <section><h4>待核对证据 · 剩余 {issues.filter(i=>!i.resolved).length} 项</h4>
+      {agent.phase==='plan' && run.state==='design' && issue && <section><h4>待核对资产 · 剩余 {issues.filter(i=>i.requires_review).length} 项</h4>
         <PreviewButton src={evidenceUrl(issue.episode,issue.sample)} title={issue.asset_name||'待核对原片'} text>
           第 {epMap[issue.episode]} 集 · {(issue.sample/24).toFixed(1)} 秒原片</PreviewButton>
         <p>{issue.reason}</p>
@@ -223,7 +239,46 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
         <Button type="primary" loading={busy} disabled={run.state!=='design'||!eligibleAssets.length} onClick={()=>command('looks')}>
           {eligibleAssets.length?`核准基础形象，生成 ${eligibleAssets.length} 张关联定稿`:'等待关联角色出图'}
         </Button>}
-      {agent.phase==='plan' && run.state==='design' && <><p>此次计划生成 {plannedCount} 张资产图，视频任务暂不启动。</p>
+      {agent.phase==='plan' && run.state==='design' && <>
+        {autoSummary&&<p>自动角色复核已用 {autoSummary.used} / {autoSettings.total_attempts} 次，
+          归集 {autoSummary.merged} 组，确认分别保留 {autoSummary.separate} 组。</p>}
+        {autoSummary?.error&&<Alert showIcon type="warning" title="自动角色复核已中断" description={autoSummary.error}/>}
+        {recentCharacterReview&&characterResult.model&&<Alert showIcon type="success" title={characterResult.title}/>}
+        {modelReview&&<Alert showIcon type={modelReview.error?'error':modelReview.decision==='unclear'?'warning':'info'}
+          title={[characterName(modelReview.source),characterName(modelReview.target)].join('、')+
+            ' · '+(modelReview.error?'复核未完成':{merge:'建议归集',separate:'建议分别保留',unclear:'证据不足'}[modelReview.decision])}
+          description={<>
+            <p>{modelReview.error||modelReview.reason}</p>
+            {modelReview.decision==='merge'&&<p>保留「{characterName(modelReview.target)}」，并入「{characterName(modelReview.source)}」。</p>}
+            {!!modelReview.moves?.length&&<ul>{modelReview.moves.map((move,i)=><li key={i}>
+              第 {epMap[move.episode]} 集「{move.name}」的 {move.count} 条出场归给「{move.target_name}」
+            </li>)}</ul>}
+            {['merge','separate'].includes(modelReview.decision)&&<Button type="primary" size="small" loading={busy}
+              onClick={async()=>{
+                if(await command('accept_character_review')){
+                  const title=modelReview.decision==='merge'?'已应用角色归集方案':'已确认两条角色分别保留';
+                  setCharacterResult({title,model:true,finishedAt:new Date().toISOString()});
+                }
+              }}>{modelReview.decision==='merge'?'应用归集方案':'确认分别保留'}</Button>}
+          </>}/>}
+        {characterReviewPairs.length>0&&<section className="character-conflicts">
+          <h4>疑似重复角色</h4>
+          <Table size="small" rowKey={row=>row.source+'/'+row.target} dataSource={characterReviewPairs}
+            pagination={{pageSize:4,hideOnSinglePage:true,showSizeChanger:false}}
+            columns={[
+              {title:'待复核角色',render:(_,row)=>[row.source,row.target].map(characterName).join('、')},
+              {title:'复核线索',render:(_,row)=><>
+                <div>{row.count?'第 '+epMap[row.episode]+' 集 '+(row.sample/24).toFixed(2)+' 秒同框冲突'+
+                  (row.count>1?' 等 '+row.count+' 处':''):row.previously_separate?'曾判分别保留':'名称相近或已有归集线索'}</div>
+                {!!row.attempts&&<div><small>已自动复核 {row.attempts} 次{row.last_reason&&' · '+row.last_reason}</small></div>}
+              </>},
+              ...(characterReviewPairs.some(row=>row.count>0)?[{title:'原片证据',render:(_,row)=>
+                row.count>0&&<Button size="small" disabled={busy} onClick={()=>setCharacterReview({
+                  asset:draft.find(a=>a.candidate===row.source),initialTarget:row.target,
+                })}>查看同框证据</Button>}]:[]),
+            ]}/>
+        </section>}
+        <p>此次计划生成 {plannedCount} 张资产图，视频任务暂不启动。</p>
         {agent.vision && <EvidenceEditor episodes={run.episodes} assets={draft} base={base} command={command} busy={busy}/>}
         <Modal open={!!evidenceCase} title="框选原片证据" width={720} footer={null} onCancel={()=>setEvidenceCase(null)}>
           {evidenceCase && <EvidenceEditor key={evidenceCase.index} caseInfo={evidenceCase} onCancel={()=>setEvidenceCase(null)}
@@ -251,7 +306,11 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
     </Modal>}
     {provisional && !draft.length && !pendingAssets.length && <Alert type="info" showIcon
       title="目前没有可显示的资产证据" description="模型调用结果和实际保存的资产会分别显示。继续制作后，可在这里查看分集识别进度。"/>}
+    {characterReview&&canEditCharacters&&<CharacterReview {...characterReview} assets={draft} episodes={run.episodes}
+      base={base} revision={board.revision} request={request} command={command} busy={busy}
+      onCancel={()=>setCharacterReview(null)} onDone={title=>setCharacterResult({title,finishedAt:new Date().toISOString()})}/>}
     {draft.length>0 && <section className="asset-inventory"><div className="pane-title"><h3>{provisional?'已定位的分集资产':'计划资产'}</h3><Tag>{draft.length} 项</Tag></div>
+      {recentCharacterReview&&!characterResult.model&&<Alert showIcon type="success" title={characterResult.title}/>}
       <Segmented aria-label="筛选资产" value={filter} onChange={setFilter} options={[{label:'全部',value:'all'},{label:'角色',value:'characters'},{label:'造型',value:'looks'},{label:'场景',value:'settings'},{label:'道具',value:'props'}]}/>
       <Table size="small" rowKey="candidate" scroll={{x:420}} dataSource={draft.filter(a=>filter==='all'||(a.parent?'looks':a.kind)===filter)}
         pagination={{pageSize:8,hideOnSinglePage:true,showSizeChanger:false}} locale={{emptyText:'没有此类资产'}}
@@ -262,7 +321,10 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
           {title:'设计依据',render:(_,a)=>a.direction||a.reason},
           {title:'原片证据',width:150,render:(_,a)=><Space wrap size="small"><PreviewButton src={sourceLink(a)} title={a.name+' · 原片证据'} text>
             第 {epMap[a.episode]} 集 · {a.index+1} 段{a.sample!=null?' · '+(a.sample/24).toFixed(2)+' 秒':''}</PreviewButton>
-            {canAdjustReference && <Button size="small" disabled={busy} onClick={()=>setReference({asset:a})}>调整截图</Button>}</Space>}]}/>
+            {canAdjustReference && <Button size="small" disabled={busy} onClick={()=>setReference({asset:a})}>调整截图</Button>}
+            {canEditCharacters&&a.kind==='characters'&&<>
+              {!a.parent&&<Button size="small" disabled={busy} onClick={()=>setCharacterReview({asset:a})}>归集角色</Button>}
+            </>}</Space>}]}/>
     </section>}
     {(pendingAssets.length>0||run.reparsing_evidence||showReparseResult) && <section className="asset-inventory">
       <div className="pane-title"><h3>待定位截图的资产</h3><Space wrap>

@@ -21,6 +21,11 @@ from .model_errors import ModelFailure
 BATCH_SIZE=8
 
 
+class StoryIdentity(InventoryFields):
+    name: str = Field(min_length=1,max_length=54)
+    evidence: str = Field(min_length=1,max_length=160)
+
+
 class AssetDescription(InventoryFields):
     kind: Literal["characters","settings","props"]
     identity: str = Field(min_length=1,max_length=72)
@@ -30,6 +35,7 @@ class AssetDescription(InventoryFields):
     design: str = Field(min_length=1,max_length=145)
     identity_design: str = Field(default="",max_length=160)
     appearance: ScreenAppearance | None = None
+    story_identity: StoryIdentity | None = None
     voice_direction: str = Field(default="",max_length=100)
     evidence: str = Field(min_length=1,max_length=160)
     uncertain: bool
@@ -251,6 +257,9 @@ def apply_scan(agent,run_id,batch,result,start,verifying,*,allow_full_frame=Fals
             if kind=="characters" and not parent:
                 observed=obs.appearance.model_dump() if obs.appearance and not obs.uncertain else {}
                 new[key]=dict(new[key],appearance=combine_appearance(new[key].get("appearance"),observed))
+                proof=obs.story_identity
+                if proof and proof.name.strip() and proof.evidence.strip():
+                    new[key]["story_identities"]={**new[key].get("story_identities",{}),proof.name.strip():proof.evidence.strip()}
             if obs.story_brands:
                 new[key]=dict(new[key],story_brands=list(dict.fromkeys([*new[key].get("story_brands",[]),*obs.story_brands])))
             if kind in {"props","settings"} and obs.source_money:
@@ -312,8 +321,7 @@ def inventory(manager,run,folder,config,ask:Callable):
     agent=run["agent"]
     use_video=agent.get("scan_mode")=="video"
     if not agent["processed"] and not any(e.get("scanned_shots") for e in run["episodes"]) and config:
-        use_video=config.inventory_mode=="video" or (config.inventory_mode=="auto" and
-            ("doubao-seed" in config.model.lower() or "ark." in config.base_url and config.model.startswith("ep-")))
+        use_video=config.inventory_mode=="video"
     agent["scan_mode"]="video" if use_video else "frames"
     if use_video:
         from .episode_scan import independent_inventory, video_pass

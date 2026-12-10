@@ -30,7 +30,7 @@ class ModelDiagnosticsTest(TestCase):
             'code':'UnsupportedInput','message':'Image input unsupported. token=test-secret data:image/jpeg;base64,abc123'}})
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{'STUDIO_DATA_DIR':tmp,'STUDIO_DATABASE_URL':''}),self.sdk(reply):
             with TestClient(create_app(),base_url='http://localhost') as client:
-                settings=dict(**self.config,expected_version=0)
+                settings=dict(**self.config,expected_version=0,inventory_mode="frames")
                 client.put('/api/llm',json=settings).raise_for_status()
                 settings['expected_version']=1
                 probe=client.post('/api/llm/test-vision',json=settings)

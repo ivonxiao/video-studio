@@ -2,8 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Drawer, Empty, Input, Mentions, Modal, Progress, Select, Space, Spin, Steps, Table, Tag, message } from 'antd';
 
 import {ArrowRightOutlined, PlayCircleFilled, SettingOutlined, VideoCameraOutlined} from '@ant-design/icons';
-import {LimitInput} from './attempts.jsx';
-import Usage from './usage.jsx';
+import {AssetMergeLimit,AutoReviewLimits,defaultAssetMergeLimit,defaultAutoReview,LimitInput} from './attempts.jsx';
 import Director from './director.jsx';
 import ModelSettings from './model-settings.jsx';
 import {ImagePreviewProvider,PreviewButton} from './image-preview.jsx';
@@ -61,34 +60,49 @@ function StoryBackground({run,analyze,busy}){
   </section>;
 }
 
-function AssetImageProgress({run,current,generated,pending,waitingBases,stopAction}){
+function AssetImageProgress({run,current,generated,pending,designsReady,designsTotal,waitingBases,stopAction}){
   const {state,redrawing_image}=run;
   const working=active(run);
   const single=working&&!!redrawing_image;
-  const generating=state==='running'&&!!current;
+  const imageCount=run.generating_asset_ids?.length||0;
+  const generating=state==='running'&&imageCount>0;
+  const designing=state==='running'&&designsReady<designsTotal;
   const total=generated+pending;
-  const status=run.stop_requested?'中止中':state==='queued'?'已排队':state==='running'?'生成中':
+  const status=run.stop_requested?'中止中':state==='queued'?'已排队':state==='running'?(generating?'正在出图':designing?'正在准备设计稿':'处理中'):
     state==='cancelled'?'已中止':state==='failed'?'已中断':state==='uncertain'?'等待核对提交':state==='needs_services'?'等待配置模型':
     waitingBases?'等待核准基础形象':pending?'等待生成':'待核准定稿';
   const currentText=run.stop_requested?(current?'正在等待「'+current.name+'」的当前请求返回。':'正在保存进度。'):generating
-    ?(single?'正在重新生成':'正在生成')+'「'+current.name+'」'
+    ?(imageCount>1?`正在生成 ${imageCount} 张图片`:(single?'正在重新生成':'正在生成')+'「'+current?.name+'」')
     :state==='queued'&&current?'下一张 · '+current.name
-    :state==='running'?'正在保存生成结果'
+    :designing||single?'正在准备目标市场的文字设计稿。'
+    :state==='running'?'正在处理图片任务。'
     :state==='design'&&waitingBases&&!pending?'当前阶段已出图，可以核准基础形象。':null;
-  const queueCount=Math.max(0,pending-(generating&&!single?1:0));
+  const queueCount=Math.max(0,pending-(generating&&!single?imageCount:0));
   return <section className="studio-card asset-progress" aria-label="资产图生成进度">
     <div className="pane-title">
       <h3>{run.redraw_batch_ids?.length?'所选资产转绘进度':'资产图生成进度'}</h3>
       <Space wrap><Tag color={working?'processing':state==='failed'?'error':'default'}>{status}</Tag>{stopAction}</Space>
     </div>
     {currentText&&<p className="asset-progress-current" role="status">{currentText}</p>}
+    {!single&&designsTotal>0&&<>
+      <div className="asset-progress-counts"><span>设计稿已完成 {designsReady} / {designsTotal} 项</span></div>
+      <Progress className="asset-progress-bar" aria-label="当前阶段设计稿进度" showInfo={false}
+        percent={Math.round(designsReady*100/designsTotal)} status={designing?'active':undefined}/>
+    </>}
     {!single&&total>0&&<Progress className="asset-progress-bar" aria-label="当前阶段出图进度"
       percent={Math.round(generated*100/total)} showInfo={false}
       status={state==='failed'?'exception':working?'active':undefined}/>}
     <dl className="asset-progress-counts">
-      <div><dt>已出图</dt><dd>{generated} / {total} 张</dd></div>
-      <div><dt>{working?'队列中':'待生成'}</dt><dd>{queueCount} 张</dd></div>
-      {waitingBases>0&&<div><dt>等待核准基础形象的关联定稿</dt><dd>{waitingBases} 张</dd></div>}
+      {single?<>
+        <div><dt>正在出图</dt><dd>{imageCount} 张</dd></div>
+        <div><dt>重绘处理中</dt><dd>{run.active_redraw_ids?.length||1} 张</dd></div>
+        <div><dt>排队重绘</dt><dd>{run.queued_redraw_ids?.length||0} 张</dd></div>
+      </>:<>
+        <div><dt>已出图</dt><dd>{generated} / {total} 张</dd></div>
+        <div><dt>待出图</dt><dd>{queueCount} 张</dd></div>
+        {run.queued_redraw_ids?.length>0&&<div><dt>排队重绘</dt><dd>{run.queued_redraw_ids.length} 张</dd></div>}
+      </>}
+      {waitingBases>0&&<div><dt>等基础形象核准后出图</dt><dd>{waitingBases} 张</dd></div>}
     </dl>
     {working&&<small>进度会自动更新。</small>}
   </section>;
@@ -632,7 +646,11 @@ export default function Production({ project, request, uploading, dirty, beginRe
   const [commissionOpen,setCommissionOpen]=useState(false);
   const [brief,setBrief]=useState('');
   const [limit,setLimit]=useState(3);
+  const [assetMergeLimit,setAssetMergeLimit]=useState(defaultAssetMergeLimit);
+  const [autoReviewLimits,setAutoReviewLimits]=useState(defaultAutoReview);
   const [editLimit,setEditLimit]=useState(null);
+  const [limitError,setLimitError]=useState('');
+  const [notice,noticeContext]=message.useMessage();
   const sequence = useRef(0);
   const mounted = useRef(true);
   const load = useCallback(async () => {
@@ -687,7 +705,10 @@ export default function Production({ project, request, uploading, dirty, beginRe
     finally { setBusy(false); }
   }
   useEffect(() => {
-    beginRef.current = async (limit) => { navigate('overview'); return await act(path,{vision:true,brief:'',max_attempts:limit}); };
+    beginRef.current = async (limit,auto_character_review,asset_merge_request_limit) => {
+      navigate('overview');
+      return await act(path,{vision:true,brief:'',max_attempts:limit,auto_character_review,asset_merge_request_limit});
+    };
     return () => { beginRef.current = null; };
   });
   const resume = (body = {}) => act(path + '/' + run.id + '/resume', body);
@@ -713,14 +734,22 @@ export default function Production({ project, request, uploading, dirty, beginRe
   const batchIds=new Set(run?.redraw_batch_ids);
   const batchArt=batchIds.size?art.filter(i=>batchIds.has(i.id)):art;
   const pendingArt=batchArt.filter(i=>i.status==='pending').sort((a,b)=>Number(!!a.is_photo)-Number(!!b.is_photo));
+  const generatedArt=batchArt.filter(i=>['approved','ready'].includes(i.status));
+  const validDesign=i=>i.localized_design?.version===i.version&&(i.kind!=='props'||Array.isArray(i.localized_design?.inscriptions));
+  const designsReady=[...pendingArt,...generatedArt].filter(i=>i.kind!=='shot'&&validDesign(i)).length;
+  const designsTotal=pendingArt.filter(i=>i.kind!=='shot').length+generatedArt.filter(i=>i.kind!=='shot'&&validDesign(i)).length;
   const waitingBases=art.filter(i=>i.status==='waiting_base').length;
   const showImageProgress=art.length>0&&!run?.board?.released&&!run.reparsing_episodes&&!run.reparsing_evidence&&!run.analyzing_background&&
     (phase==='identities'||phase==='art'||run.redrawing_image);
   const currentImage=showImageProgress&&waiting
-    ?run.redrawing_image?run.board.images[run.redrawing_image]:pendingArt[0]
+    ?run.board.images[run.generating_asset_id]||(run.state==='queued'?run.board.images[run.redrawing_image]||pendingArt[0]:null)
     :null;
+  const uncertainImages=run?.state==='uncertain'?(run.generating_asset_ids?.length||0):0;
   const stopAction=waiting&&<Button danger size="small" disabled={busy||run.stop_requested}
     onClick={()=>setConfirmStop(true)}>{run.stop_requested?'已请求中止':'中止制作'}</Button>;
+  const imageProgress=showImageProgress&&<AssetImageProgress run={run} current={currentImage} generated={generatedArt.length}
+    pending={pendingArt.length} designsReady={designsReady} designsTotal={designsTotal} waitingBases={waitingBases}
+    stopAction={view==='assets'?stopAction:null}/>;
 
   function nextAction(){
     if(!run){
@@ -746,7 +775,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     run?.state==='review'?'分集成片已就绪':run?.state==='failed'?'制作中断，可继续上次任务':
     run?.state==='cancelled'?'制作已中止':run?.stop_requested?'等待当前请求返回后中止':
     run?.state==='uncertain'?'需要核对上次提交':run?.state==='unsupported'?'当前配音语言暂未支持':
-    waiting?(run.analyzing_background?'正在补析剧情背景':run.reparsing_episodes?'正在重新解析指定分集':run.reparsing_evidence?'正在重新解析待定位资产':
+    waiting?(run.character_auto_reviewing?'正在自动复核角色':run.character_rechecking?'正在复核角色归属':run.analyzing_background?'正在补析剧情背景':run.reparsing_episodes?'正在重新解析指定分集':run.reparsing_evidence?'正在重新解析待定位资产':
       run.redrawing_image?'正在转绘选中的资产图':preparingStoryboard(run)?'正在解析分镜':
       stage===0?'Agent 正在解析分集素材':stage===1?'正在生成资产定稿':'正在制作分集'):
     phase==='plan'?'资产计划等待确认':phase==='identities'?'基础形象等待核准':
@@ -759,9 +788,10 @@ export default function Production({ project, request, uploading, dirty, beginRe
     !hasInputs?'上传各集原片，选择目标国家和语言。':'Agent 将建立整剧资产计划，先确认设计图，再启动视频生成。');
   const previews=run?.episodes.filter(e=>e.clips.length).slice(0,3)||[];
   const acceptCommission=async()=>{
+    const options={vision:true,brief,max_attempts:limit,asset_merge_request_limit:assetMergeLimit,auto_character_review:autoReviewLimits};
     const result=run && run.state==='design' && !art.length
-      ?await act(path+'/'+run.id+'/agent',{action:'plan',vision:true,brief,max_attempts:limit,revision:run.board.revision})
-      :await act(path,{vision:true,brief,max_attempts:limit});
+      ?await act(path+'/'+run.id+'/agent',{action:'plan',revision:run.board.revision,...options})
+      :await act(path,options);
     if(result){setCommissionOpen(false);setBrief('');navigate('overview');}
   };
   const footer=run?.state==='needs_model' && <Button onClick={()=>resume()} loading={busy}>连接后继续</Button>;
@@ -776,6 +806,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
       {view==='assets'&&<Button type="primary" size="small" loading={busy} onClick={action}>{actionLabel}</Button>}
     </Space>}/>;
   return <ImagePreviewProvider><section className="production-panel console-production">
+    {noticeContext}
     {error && <Alert showIcon type="error" title={error} action={<Button size="small" onClick={load}>刷新进度</Button>} />}
     {run?.model_failure&&<ModelFailureNotice failure={run.model_failure} openModel={openModel}/>}
     {view==='overview'&&imageFailureNotice}
@@ -803,7 +834,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
         <Button type="text" size="small" icon={<SettingOutlined/>} onClick={()=>setSettings(true)}>制作模型</Button></div>
         <Steps size="small" current={stage===2?(run?.state==='storyboard_review'||run?.dialogue_plan_pending?2:3):stage>2?4:stage} responsive items={['解析全剧','资产定稿','分镜审阅','音画生成','分集交付'].map(title=>({title}))}/>
       </section>
-      {run&&<details className="studio-card"><summary>模型调用与费用</summary><Usage key={run.id} request={request} runId={run.id}/></details>}
+      {imageProgress}
+      {run&&<Button href={'#/costs?project='+encodeURIComponent(project.id)}>查看本剧成本</Button>}
       {run&&<StoryBackground run={run} busy={busy} analyze={()=>act(path+'/'+run.id+'/agent',{action:'analyze_background',revision:run.board.revision})}/>}
       {run&&<div className="overview-grid">
         <section className="studio-card"><div className="pane-title"><h2>分集素材</h2><Button type="link" size="small" onClick={()=>navigate('setup')}>查看全部</Button></div>
@@ -817,9 +849,10 @@ export default function Production({ project, request, uploading, dirty, beginRe
             assetCount||pendingAssetCount||phase==='plan'?assetCount+' 项': '尚未编制'}
             {canShowAssets && (assetCount>0||pendingAssetCount>0) &&
               <Button type="link" size="small" onClick={()=>navigate('assets')}>查看资产</Button>}</dd></div>
-          <div><dt>自主核查上限</dt><dd>每项 {run.agent?.max_attempts??3} 次
-            {run.agent && ['failed','needs_model','needs_services','design','review'].includes(run.state) &&
-              <Button type="link" size="small" onClick={()=>setEditLimit(run.agent.max_attempts??3)}>调整</Button>}</dd></div>
+          <div><dt>自主核查上限</dt><dd>每项 {run.agent?.max_attempts??3} 次 · 跨集核查共 {run.agent?.asset_merge_request_limit??defaultAssetMergeLimit} 次
+            {run.agent && ['failed','needs_model','needs_services','design','review','cancelled'].includes(run.state) &&
+              <Button type="link" size="small" onClick={()=>{setLimitError('');setEditLimit({max_attempts:run.agent.max_attempts??3,
+                asset_merge_request_limit:run.agent.asset_merge_request_limit??defaultAssetMergeLimit});}}>调整</Button>}</dd></div>
           <div><dt>视频片段</dt><dd>{shots?rendered+' / '+shots+' 已转绘':'等待解析'}</dd></div>
           <div><dt>分集交付</dt><dd>{done} / {run.episodes.length} 集已出片</dd></div></dl>
         </section></div>}
@@ -835,8 +868,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     {episodeRoute&&runs&&(!run||!run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
       <Alert showIcon type="warning" title="找不到该分集工作台" action={<Button onClick={()=>navigate('delivery')}>返回分集交付</Button>}/>}
     {view==='assets'&&runs&&(canShowAssets?<>
-      {showImageProgress&&<AssetImageProgress run={run} current={currentImage} generated={batchArt.filter(i=>['approved','ready'].includes(i.status)).length}
-        pending={pendingArt.length} waitingBases={waitingBases} stopAction={stopAction}/>}
+      {imageProgress}
       {waiting&&!showImageProgress&&<Alert showIcon type="info"
         title={run.state==='queued'&&!run.stop_requested?'任务已排队':heading} description={description} action={stopAction}/>}
       {imageFailureNotice}
@@ -859,13 +891,24 @@ export default function Production({ project, request, uploading, dirty, beginRe
       {!run.board?.released&&<Button onClick={()=>navigate('overview')}>查看当前制作任务</Button>}
     </section>:pendingScreen)}
     <Modal open={editLimit!=null} title="调整本版本的自主核查上限" okText="保存" cancelText="取消" confirmLoading={busy}
-      onCancel={()=>setEditLimit(null)} onOk={async()=>{if(await act(path+'/'+run.id+'/agent',{action:'policy',
-        max_attempts:editLimit,revision:run.board.revision}))setEditLimit(null);}}>
-      <LimitInput value={editLimit} onChange={setEditLimit}/><p>已用次数累计保留。</p>
+      onCancel={()=>setEditLimit(null)} onOk={async()=>{setLimitError('');if(await act(path+'/'+run.id+'/agent',{action:'policy',
+        ...editLimit,revision:run.board.revision},e=>setLimitError(e.message))){
+          setEditLimit(null);notice.success({content:'核查上限已保存',duration:10});
+        }}}>
+      <Space direction="vertical">
+        <LimitInput value={editLimit?.max_attempts} onChange={max_attempts=>setEditLimit(old=>({...old,max_attempts}))}/>
+        <AssetMergeLimit value={editLimit?.asset_merge_request_limit}
+          onChange={asset_merge_request_limit=>setEditLimit(old=>({...old,asset_merge_request_limit}))}/>
+        <span>包含接口重试，已用次数累计保留。设为 0 时关闭跨集资产的模型核查。</span>
+        {limitError&&<Alert showIcon type="error" title={limitError}/>}
+      </Space>
     </Modal>
     <Modal open={commissionOpen} title="委托整剧制作" onCancel={()=>setCommissionOpen(false)} onOk={acceptCommission} confirmLoading={busy} okText="确认委托" cancelText="取消">
       <p>视觉模型将解析整剧的角色、造型、场景和道具。含对白分集将提取字幕或使用转写接口，生成目标语言台词。已连接模型时会按识别模式发送分集视频或证据帧并按接口计费，未连接时会保存委托。</p>
       <LimitInput value={limit} onChange={setLimit}/>
+      <div><AssetMergeLimit value={assetMergeLimit} onChange={setAssetMergeLimit}/></div>
+      <p>跨集角色自动复核用不同原片证据得出一致结论后，会自动归集或修正出场。全剧上限设为 0 可关闭。</p>
+      <AutoReviewLimits value={autoReviewLimits} onChange={setAutoReviewLimits}/>
       <label className="brief-label">制作要求（选填）<Input.TextArea maxLength={500} value={brief} onChange={e=>setBrief(e.target.value)} placeholder="例如，保留推动剧情的信物和制服差异"/></label>
     </Modal>
     <Drawer open={!!source} onClose={()=>setSource(null)} title={source&&'原片 · 第 '+source.position+' 集'} size="large">
@@ -879,10 +922,10 @@ export default function Production({ project, request, uploading, dirty, beginRe
         }}/>
     </Modal>}
     {resolve && <Modal open title="核对生成请求" onCancel={() => setResolve(false)} footer={null}>
-      <p>{run?.redrawing_image?'上次图片请求未返回结果。请先核对图片服务的记录，再确认重新提交这张图。':
+      <p>{uncertainImages?`有 ${uncertainImages} 个图片请求未返回结果。请先核对图片服务的记录，再确认重新提交。`:
         '本机尚未收到任务编号。若视频模型已受理，请填入任务 ID 以继续获取结果。'}</p>
-      {!run?.redrawing_image&&<Input aria-label="视频任务 ID" placeholder="视频任务 ID" value={taskId} onChange={(e) => setTaskId(e.target.value.trim())} />}
-      <Space wrap style={{marginTop: 16}}>{!run?.redrawing_image&&<Button type="primary" disabled={!taskId} loading={busy}
+      {!uncertainImages&&<Input aria-label="视频任务 ID" placeholder="视频任务 ID" value={taskId} onChange={(e) => setTaskId(e.target.value.trim())} />}
+      <Space wrap style={{marginTop: 16}}>{!uncertainImages&&<Button type="primary" disabled={!taskId} loading={busy}
         onClick={async () => {if (await resume({task_id: taskId})) setResolve(false);}}>接回已有任务</Button>}
         <Button loading={busy} onClick={async () => {if (await resume({resubmit:true})) setResolve(false);}}>已核对，重新提交并计费</Button></Space>
     </Modal>}

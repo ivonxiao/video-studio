@@ -1,0 +1,30 @@
+.cost-ledger .ant-tabs-nav { margin-bottom: 0; }
+.cost-project-filter { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.cost-project-select { width: min(320px, 80%); }
+.cost-project-link.ant-btn { height: auto; padding: 0; white-space: normal; text-align: left; }
+.cost-metrics {
+  display: grid;
+  grid-template-columns: 2fr repeat(3, minmax(0, 1fr));
+  border-block: 1px solid #d8d8dd;
+  background: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.cost-metrics > div { min-width: 0; padding: 16px 20px; border-inline-end: 1px solid #d8d8dd; }
+.cost-metrics > div:last-child { border-inline-end: 0; }
+.cost-metrics span { display: block; color: #606068; font-size: 13px; }
+.cost-metrics strong { display: block; margin-top: 6px; overflow-wrap: anywhere; font-size: 25px; }
+.cost-metrics > div:first-child strong { color: #002fa7; }
+.cost-token-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: -1px; }
+.cost-token-metrics > div:first-child strong { color: inherit; }
+.cost-rate-note { margin: 10px 0 18px; color: #606068; font-size: 13px; }
+.cost-table { margin-bottom: 16px; }
+.cost-table h2 { font-size: 17px; margin: 0 0 12px; }
+.cost-table td { font-variant-numeric: tabular-nums; }
+.cost-table td small { display: block; color: #606068; }
+.cost-call-detail p { margin: 4px 0; }
+.cost-endpoint { color: #606068; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .cost-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cost-metrics > div:nth-child(2) { border-inline-end: 0; }
+  .cost-metrics > div:nth-child(-n+2) { border-bottom: 1px solid #d8d8dd; }
+}

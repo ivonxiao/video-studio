@@ -1,3 +1,4 @@
+import fcntl
 import json
 import math
 import os
@@ -44,6 +45,9 @@ class ProjectStore:
     def __init__(self, path: Path):
         self.path = path.resolve()
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.locks = self.path / "project-locks"
+        self.locks.mkdir(mode=0o700, exist_ok=True)
+        self.trash = self.path / "project-trash"
         with self.connect() as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
@@ -68,6 +72,18 @@ class ProjectStore:
                     UNIQUE (project_id, position)
                 );
             """)
+
+    @contextmanager
+    def project_activity(self, project_id: str, *, exclusive=False, wait=False):
+        """Keep project requests and workers out while its data is being removed."""
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        with (self.locks / project_id).open("a") as handle:
+            try:
+                fcntl.flock(handle, mode | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError as exc:
+                detail = "该剧有操作正在进行，请完成或中止后再删除" if exclusive else "该剧正在删除，请稍后重试"
+                raise HTTPException(409, detail) from exc
+            yield
 
     @contextmanager
     def connect(self):
@@ -109,7 +125,9 @@ class ProjectStore:
 
     def create(self, project: ProjectInput):
         project_id = str(project.id)
-        with self.connect() as conn:
+        with self.project_activity(project_id), self.connect() as conn:
+            if (self.trash / project_id).exists():
+                raise HTTPException(409, "该项目有待清理的文件，请重新创建短剧")
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES (?, ?) ON CONFLICT DO NOTHING",
                 (project_id, project.title),

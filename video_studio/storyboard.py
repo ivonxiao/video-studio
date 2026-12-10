@@ -30,6 +30,18 @@ WHITE_BACKGROUND = (
     "Include the floor and margins. Exclude colored backgrounds, gray tones, gradients, scenery, "
     "horizon lines, contact shadows and cast shadows."
 )
+EMPTY_LOCATION = (
+    "Final requirement for this location asset: every part of the image must show an unoccupied environment. "
+    "Use the story and design descriptions to establish the physical layout, including entrances, seating and "
+    "clear routes. Leave all positions and seats empty. Exclude visible people, partial bodies, silhouettes, "
+    "reflections of people, crowds, portraits and people on screens, including in doorways, windows and the distant background. "
+    "Use unpopulated artwork and screen graphics. Omit every person or character action mentioned above."
+)
+STANDALONE_PROP = (
+    "Final requirement for this prop asset: show the complete physical object by itself on the empty background. "
+    "Omit holders, hands, fingers, all body parts, mannequins, human silhouettes and reflections around the object. "
+    "Use any mentioned handling or interaction only to infer the object's shape, scale, condition or function."
+)
 TURNAROUND_LAYOUT = (
     "Create ONE wide photographic character turnaround sheet (3:2 or wider), EXACTLY FOUR views. "
     "On the left, show a tight eye-level front-facing head-and-shoulders portrait with white space above the hair. "
@@ -199,7 +211,7 @@ def edit(run, body, *, folder=None):
     states = {"design","failed","needs_services","cancelled"} if redrawing or body.action=="activate_version" else {"design"}
     if board and board.get("released") and body.action in {"redraw","approve","activate_version"} and production_restart.idle(run):
         states.add(run["state"])
-    if body.action=="redraw" and run.get("image_redraw"):
+    if body.action=="redraw" and (run.get("image_redraw") or run.get("asset_image_batch")):
         states.update({"queued","running"})
     version_matches=False
     if board and body.action=="redraw" and body.image_version:
@@ -287,7 +299,7 @@ def edit(run, body, *, folder=None):
         run["agent"]["phase"]="identities" if any(item["status"]=="waiting_base" for item in assets) else "art"
         run.update(state="queued",missing=[],note="")
     elif action == "redraw":
-        appending=bool(run.get("image_redraw"))
+        appending=bool(run.get("image_redraw") or run.get("asset_image_batch") and run["state"] in {"queued","running"})
         queue_redraw(run,board,body)
         if appending:
             return
@@ -345,8 +357,12 @@ def queue_redraw(run, board, body):
         candidate["previous_version"]=item["version"]
     candidate.update(status="pending",version=str(uuid4()),redraw_note=body.note.strip())
     candidate.pop("reference_versions",None)
-    if active:=run.get("image_redraw"):
-        tasks=[active["item"],*run.get("redraw_queue",[])]
+    batch_running=run.get("asset_image_batch") and run["state"] in {"queued","running"}
+    if run.get("image_redraw") or batch_running:
+        tasks=[*redraw_items(run),*run.get("redraw_queue",[])]
+        if batch_running:
+            take=set(run.get("redraw_batch_ids",[]))
+            tasks.extend(a for a in images.values() if a["status"]=="pending" and (not take or a["id"] in take))
         require(all(task["id"]!=item["id"] for task in tasks),"这张图已经提交转绘")
         require(all(task["id"] not in item["refs"] and item["id"] not in task["refs"] for task in tasks),
                 "关联定稿正在转绘，请在核准后提交")
@@ -365,10 +381,13 @@ def start_redraw(run,candidate):
     run["state"]="queued"
 
 
-def finish_redraw(run, error=None, failure=None, *, cancelled=False):
-    redraw=run.pop("image_redraw")
-    run["_finished_redraw"]=True
-    item=redraw["item"]
+def redraw_items(run):
+    if redraw:=run.get("image_redraw"):
+        return [redraw["item"],*redraw.get("workers",[])]
+    return []
+
+
+def finish_redraw_item(run,item,error=None,failure=None,*,cancelled=False):
     board=run["board"]
     images=board["images"]
     if error:
@@ -382,13 +401,24 @@ def finish_redraw(run, error=None, failure=None, *, cancelled=False):
     delayed=item["status"]=="waiting_base"
     status="cancelled" if cancelled else "failed" if error else "waiting_base" if delayed else "completed"
     images[item["id"]]["redraw_status"]=dict(state=status,finished_at=datetime.now(timezone.utc).isoformat())
+    run["last_redraw_image"]=item["id"]
+    board["revision"]+=1
+    return delayed
+
+
+def finish_redraw(run, error=None, failure=None, *, cancelled=False):
+    redraw=run.pop("image_redraw")
+    run["_finished_redraw"]=True
+    item=redraw["item"]
+    board=run["board"]
+    images=board["images"]
+    delayed=finish_redraw_item(run,item,error,failure,cancelled=cancelled)
     run.update(state=redraw["state"],note=redraw["note"],missing=redraw["missing"])
     if not error and not board["released"]:
         if run.get("agent",{}).get("phase")=="identities" and not any(i["status"]=="waiting_base" for i in images.values()):
             run["agent"]["phase"]="art"
         if delayed or not any(i["status"]=="pending" for i in images.values()):
             run.update(state="design",note="",missing=[])
-    board["revision"]+=1
 
 
 def invalidate_image_dependents(run,item):
@@ -490,7 +520,7 @@ def generate(manager, run, folder, services, item):
         repair=item.get("repair_reference") if item["kind"]=="shot" else None
         if repair:
             paths.append(folder / ep["id"] / (repair["id"] + ".jpg"))
-        sheet = ref_sheet(paths,folder / "asset-sheet.jpg") if paths else None
+        sheet = ref_sheet(paths,folder / f"asset-sheet-{item['version']}.jpg") if paths else None
         market=localized_art.market_label(run["country"])
         plan=localized_art.current_design(item)
         if item.get("parent"):
@@ -612,9 +642,15 @@ def generate(manager, run, folder, services, item):
         elif item["kind"]=="settings":
             size=(1536,1024)
             item["design_format"]=LOCALIZED_LOCATION
+            prompt+="\n"+EMPTY_LOCATION
         elif item["kind"]=="props":
             size=(1024,1024)
             item["design_format"]=LOCALIZED_PROP
+            prompt+="\n"+STANDALONE_PROP
+            if photo and item.get("photo_people"):
+                prompt+=" Confine the specified pictured people to the physical image area of the prop."
+            else:
+                prompt+=" Exclude all human figures, portraits and human imagery from the prop and its surroundings."
         if not plan:
             item.pop("localized_design",None)
         try:

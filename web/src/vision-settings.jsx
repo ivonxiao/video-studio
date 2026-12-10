@@ -7,15 +7,14 @@ const protocols=[
   {value:'chat_completions', label:'OpenAI-compatible Chat Completions'},
 ];
 const inventoryModes=[
-  {value:'auto', label:'自动（豆包 Seed 使用视频）'},
-  {value:'video', label:'视频识别与本地截图'},
+  {value:'video', label:'视频识别'},
   {value:'frames', label:'抽帧识别'},
 ];
 const defaults={name:'', protocol:'responses', base_url:'', model:'', api_key:'',
-  max_output_tokens:8192, inventory_mode:'auto', currency:'CNY', input_rate:null, output_rate:null};
+  max_output_tokens:8192, inventory_mode:'video', currency:'CNY', input_rate:null, cached_input_rate:null, output_rate:null};
 const stages=[
   {key:'default', label:'默认模型', hint:'台词翻译、人名本地化及沿用默认的环节。'},
-  {key:'assets', label:'资产识别', hint:'首轮识别和资产证据重新解析。'},
+  {key:'assets', label:'资产识别', hint:'首轮识别和资产复核。较大的视频使用对象存储的限时地址。'},
   {key:'storyboard', label:'逐镜分镜', hint:'分析原片镜头中的人物、动作和机位。'},
 ];
 
@@ -139,9 +138,11 @@ export default function VisionSettings({request,afterSave}) {
         <Form.Item name="inventory_mode" label="首轮资产识别输入方式"><Select options={inventoryModes}/></Form.Item>
         <Space wrap align="start">
           <Form.Item name="currency" label="计价币种"><Select options={['CNY','USD'].map(value=>({value,label:value}))}/></Form.Item>
-          <Form.Item name="input_rate" label="每百万输入 tokens 单价"><InputNumber min={0} placeholder="选填"/></Form.Item>
-          <Form.Item name="output_rate" label="每百万输出 tokens 单价"><InputNumber min={0} placeholder="选填"/></Form.Item>
+          <Form.Item name="input_rate" label="每百万未命中输入 tokens 单价"><InputNumber min={0} max={1000000} placeholder="选填"/></Form.Item>
+          <Form.Item name="cached_input_rate" label="每百万缓存命中输入 tokens 单价"><InputNumber min={0} max={1000000} placeholder="选填"/></Form.Item>
+          <Form.Item name="output_rate" label="每百万输出 tokens 单价"><InputNumber min={0} max={1000000} placeholder="选填"/></Form.Item>
         </Space>
+        <p className="model-hint">普通输入单价只用于未命中的 tokens。供应商报告命中而缓存单价留空时，费用显示为待确认。</p>
         <Space wrap>
           <Button onClick={()=>apply('vision')} loading={busy==='vision'}>测试图片输入</Button>
           <Button onClick={()=>apply('test')} loading={busy==='test'}>测试文本连接</Button>

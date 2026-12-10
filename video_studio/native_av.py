@@ -1100,6 +1100,8 @@ def render_job(manager,run,ep,folder,job,i,cues,svc):
     except (ValueError,subprocess.CalledProcessError) as exc:
         job.pop("task",None)
         raise ServiceFailure("模型输出的音频、画面或时长不完整，请重试此生成段。") from exc
+    if job.get("keep_generated_duration") and (record_duration:=getattr(svc,"record_video_duration",None)):
+        record_duration(job["task"],frames/media.FPS)
     from . import segment_versions
     from uuid import uuid4
     request=run.get("segment_request") or {}

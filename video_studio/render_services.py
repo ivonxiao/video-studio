@@ -1,5 +1,6 @@
 """Image editing and native audiovisual generation adapters."""
 import base64
+import hashlib
 import os
 import re
 import time
@@ -10,6 +11,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field, SecretStr, field_validator
 from .domain import StrictModel
+from .media_usage import MediaKind, provider_usage, track
 from .video_models import MODELS, VIDEO_LIMITS, VideoFamily
 
 
@@ -169,6 +171,27 @@ class MediaProfile(StrictModel):
             return url._replace(path="/api/v1"+QWEN_ASR_PATH).geturl()
         return self.speech_base+"/audio/transcriptions"
 
+    def cost_model(self, kind: MediaKind):
+        if kind=="image":
+            model,provider=self.image_model(),self.image_provider
+            endpoint=self.ark_base if provider=="seedream" else self.openai_base
+            stage,default="图片生成","image" if provider=="seedream" else "image_tokens"
+        elif kind=="video":
+            model,provider,endpoint=self.video_model(),self.video_family,self.video_url()
+            stage,default="视频生成","tokens" if provider.startswith("seedance-") else "second"
+        else:
+            model,endpoint=self.speech_model,self.speech_endpoint()
+            provider="qwen-asr" if endpoint.endswith(QWEN_ASR_PATH) else "openai-compatible"
+            stage="原片转写"
+            default="io_tokens" if model.lower().startswith(("gpt-4o-transcribe","gpt-4o-mini-transcribe")) else "second"
+        key=hashlib.sha256(f"{kind}\n{provider}\n{endpoint}\n{model}".encode()).hexdigest()
+        return dict(key=key,kind=kind,model=model,provider=provider,endpoint=endpoint,stage=stage,default_mode=default)
+
+    def cost_models(self):
+        images=[self.model_copy(update={"image_provider":provider}).cost_model("image") for provider in ("seedream","gpt-image")]
+        videos=[self.model_copy(update={"video_family":family}).cost_model("video") for family in MODELS]
+        return [entry for entry in [*images,*videos,self.cost_model("speech")] if entry["model"] and entry["endpoint"]]
+
 
 class MediaEdit(MediaProfile):
     video_concurrency_edit: VideoConcurrencyEdit | None=None
@@ -214,6 +237,7 @@ class MediaServices:
     def __init__(self,profile,keys):
         self.profile=profile
         self.keys=keys
+        self.ledger=None
 
     def headers(self,service):
         return {"Authorization":"Bearer "+self.keys[service]}
@@ -264,18 +288,30 @@ class MediaServices:
                      "size":output_size,"response_format":"b64_json","stream":False,"watermark":False}
             if files:
                 payload["image"]=[uri(f) for f in files]
-            res=httpx.post(profile.ark_base+endpoint,headers=self.headers("ark"),json=payload,timeout=480)
+            args=dict(json=payload)
+            base, service=profile.ark_base,"ark"
         else:
             output_size="1024x1024" if size[0]==size[1] else "1536x1024" if size[0]>size[1] else "1024x1536"
             payload={"model":profile.image_model(),"prompt":prompt,"size":output_size}
             if files:
                 endpoint="/images/edits"
-                res=httpx.post(profile.openai_base+endpoint,headers=self.headers("openai"),data=payload,
-                    files=[upload_image(f) for f in files],timeout=480)
+                args=dict(data=payload,files=[upload_image(f) for f in files])
             else:
                 endpoint="/images/generations"
-                res=httpx.post(profile.openai_base+endpoint,headers=self.headers("openai"),json=payload,timeout=480)
-        result=self.image_response(res,endpoint,files,output_size)["data"][0]
+                args=dict(json=payload)
+            base, service=profile.openai_base,"openai"
+        with track(self.ledger,profile.cost_model("image"),variant=output_size) as call:
+            res=httpx.post(base+endpoint,headers=self.headers(service),timeout=480,**args)
+            body=self.image_response(res,endpoint,files,output_size)
+            results=body["data"]
+            if call is not None:
+                count=sum(bool(item.get("b64_json") or item.get("url")) for item in results)
+                call.update(provider_usage(body,quantity=count),request_id=body.get("request_id") or res.headers.get("x-request-id"))
+                if service=="ark" and call["total_tokens"] is None:
+                    call["total_tokens"]=call["output_tokens"]
+            if not results:
+                raise ServiceFailure("图片模型未返回生成结果")
+            result=results[0]
         if result.get("b64_json"):
             data=base64.b64decode(result["b64_json"],validate=True)
             if not data: raise ServiceFailure("图片模型返回空文件")
@@ -289,6 +325,10 @@ class MediaServices:
         from .llm_usage import check_run_active
 
         check_run_active()
+        with track(self.ledger,self.profile.cost_model("speech")) as call:
+            return self._transcribe(audio,call)
+
+    def _transcribe(self,audio,call):
         endpoint=self.profile.speech_endpoint()
         if endpoint.endswith(QWEN_ASR_PATH):
             audio_data="data:audio/mpeg;base64,"+base64.b64encode(audio.read_bytes()).decode("ascii")
@@ -299,6 +339,7 @@ class MediaServices:
             response=httpx.post(endpoint,headers=self.headers("speech"),json={"model":self.profile.speech_model,
                 "input":{"messages":[message]},"parameters":parameters},timeout=360)
             data=self.speech_response(response,endpoint)
+            self.transcription_usage(call,response,data,audio)
             output=data.get("output")
             if not isinstance(output,dict):
                 raise ServiceFailure("千问转写响应缺少 output")
@@ -321,9 +362,27 @@ class MediaServices:
                 data={"model":self.profile.speech_model,"response_format":"verbose_json","timestamp_granularities[]":"segment"},
                 files={"file":("source.mp3",f,"audio/mpeg")}, timeout=360)
         data=self.speech_response(response,endpoint)
+        self.transcription_usage(call,response,data,audio)
         if not isinstance(data.get("segments"),list) or data.get("text","").strip() and not data["segments"]:
             raise ServiceFailure("转写接口未返回带时间戳的台词")
         return data["segments"]
+
+    @staticmethod
+    def transcription_usage(call,response,data,audio):
+        if call is None:
+            return
+        call.update(provider_usage(data),status="success",request_id=data.get("request_id") or response.headers.get("x-request-id"))
+        if call["media_seconds"] is None:
+            import subprocess
+
+            from .render_media import probe
+
+            try:
+                duration=float(probe(audio,"-show_format")["format"]["duration"])
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                return
+            if 0 < duration < 1e6:
+                call.update(media_seconds=duration,duration_source="audio")
 
     def speech_response(self,response,endpoint):
         if response.is_error:
@@ -398,19 +457,24 @@ class MediaServices:
             else:
                 endpoint=base+"/contents/generations/tasks"
                 payload.update(resolution=resolution.lower(),watermark=False)
-        res=httpx.post(endpoint,headers=headers,json=payload,timeout=120)
-        if 400<=res.status_code<500 and res.status_code!=408:
-            raise self.video_rejection(res)
-        body=self.response(res,p.video_family)
-        if protocol=="wan":return body["output"]["task_id"]
-        if protocol=="minimax":return body["task_id"]
-        return body["id"]
+        with track(self.ledger,p.cost_model("video"),seconds=duration,variant=resolution) as call:
+            res=httpx.post(endpoint,headers=headers,json=payload,timeout=120)
+            if 400<=res.status_code<500 and res.status_code!=408:
+                raise self.video_rejection(res)
+            body=self.response(res,p.video_family)
+            task=body["output"]["task_id"] if protocol=="wan" else body["task_id" if protocol=="minimax" else "id"]
+            if call is not None:
+                call.update(status="pending",task_id=str(task),request_id=body.get("request_id") or res.headers.get("x-request-id"))
+            return task
 
     def await_video(self,task):
         from .llm_usage import check_run_active
 
         p=self.profile
         protocol=p.video_protocol()
+        call=self.ledger.video_call(p.cost_model("video")["key"],task) if self.ledger else None
+        if call and call["status"] in {"success","failed"}:
+            call=None
         path={"ark":"/contents/generations/tasks/","wan":"/tasks/","minimax":"/query/video_generation/"}[protocol]
         url=p.video_url()+path+quote(str(task),safe="")
         deadline=time.monotonic()+10800
@@ -433,13 +497,30 @@ class MediaServices:
                     status=result["status"].lower()
                     video=(result.get("content") or {}).get("url" if protocol=="minimax" else "video_url")
                 if status=="succeeded":
+                    if call:
+                        values=provider_usage(body,seconds=call["requested_seconds"],quantity=1)
+                        if protocol=="ark" and values["total_tokens"] is None and values["input_tokens"] is None:
+                            values["total_tokens"]=values["output_tokens"]
+                        usage=body.get("usage")
+                        if isinstance(usage,dict) and isinstance(usage.get("served_model"),str):
+                            values["served_model"]=usage["served_model"]
+                        self.ledger.finish_media(call["id"],dict(values,status="success"))
                     if not video:raise ServiceFailure("视频任务已完成，但接口未返回产物地址")
                     return video
                 if status in {"failed","cancelled","canceled","expired","unknown"}:
                     code=(result.get("error") or {}).get("code") or result.get("code") or status
+                    if call:
+                        self.ledger.finish_media(call["id"],dict(status="failed",finish_reason=str(code)[:160]))
                     raise Rejected(f"视频模型任务失败（{code}），请核对参考素材及模型权限")
                 time.sleep(8)
         raise ServiceFailure("视频模型仍在处理，稍后可继续查询原任务")
+
+    def record_video_duration(self, task, seconds):
+        if not self.ledger:
+            return
+        call=self.ledger.video_call(self.profile.cost_model("video")["key"],task)
+        if call and call["status"]=="success" and call["duration_source"]=="request" and seconds>0:
+            self.ledger.finish_media(call["id"],dict(status="success",media_seconds=seconds,duration_source="output"))
 
     @staticmethod
     def download(url,path):

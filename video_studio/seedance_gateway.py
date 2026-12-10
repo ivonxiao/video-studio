@@ -1,8 +1,6 @@
 """Prepare private COS images and character assets for the Seedance gateway."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import json
 import re
@@ -15,21 +13,8 @@ import httpx
 
 from .llm_usage import check_run_active
 from .model_errors import safe_text
+from .object_storage import connect_cos, exclusive_upload
 from .render_services import ASSET_URI, COS_HOST, Rejected, https_reference, image_type
-
-
-@contextmanager
-def _exclusive(path):
-    with path.open("a") as handle:
-        while True:
-            check_run_active()
-            try:
-                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                time.sleep(.25)
-            else:
-                break
-        yield
 
 
 @dataclass(frozen=True)
@@ -104,8 +89,6 @@ class SeedanceAssetLibrary:
         secret = self.services.keys.get("cos")
         if not settings or not self.profile.cos_secret_id.strip() or not secret:
             raise Rejected("请在配置视频接口中补全腾讯云 COS 存储桶域名、SecretId 和 SecretKey，再生成本段")
-        from boto3 import client
-        from botocore.config import Config
         from botocore.exceptions import BotoCoreError, ClientError
 
         bucket, region = settings.group("bucket", "region")
@@ -114,15 +97,9 @@ class SeedanceAssetLibrary:
         try:
             with self.cos_lock:
                 if self.cos is None:
-                    self.cos = client(
-                        "s3", endpoint_url=f"https://cos.{region}.myqcloud.com", region_name=region,
-                        aws_access_key_id=self.profile.cos_secret_id.strip(), aws_secret_access_key=secret,
-                        config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"},
-                                      connect_timeout=10, read_timeout=35, retries={"total_max_attempts": 2},
-                                      request_checksum_calculation="when_required"),
-                    )
+                    self.cos = connect_cos(region,self.profile.cos_secret_id,secret)
             self.storage_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
-            with _exclusive(self.storage_cache / (digest+".lock")):
+            with exclusive_upload(self.storage_cache / (digest+".lock")):
                 receipt=self.storage_cache / (digest+".json")
                 if not receipt.is_file():
                     # Existing jobs may have uploaded this exact object before upload receipts were introduced.
@@ -164,13 +141,13 @@ class SeedanceAssetLibrary:
 
         self.cache.mkdir(parents=True, mode=0o700, exist_ok=True)
         path = self.cache / f"{digest}.json"
-        with _exclusive(path.with_suffix(".lock")):
+        with exclusive_upload(path.with_suffix(".lock")):
             receipt = self._read(path)
             if receipt.get("active"):
                 return f"asset://{receipt['id']}"
             if not receipt:
                 url = ref if data is None else self._signed_image(data, digest)
-                with _exclusive(self.cache/"group.lock"):
+                with exclusive_upload(self.cache/"group.lock"):
                     group_id = self._group()
                 asset_id = self._request("/assets", {
                     "url": url, "name": f"studio-ref-{digest[:24]}", "assetType": "Image",

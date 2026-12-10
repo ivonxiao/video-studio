@@ -84,6 +84,7 @@ hard_cuts 是该镜头记录内已知的原片硬切时间，按切点分清前�
 镜头描述省略画面外叠加的字幕、标题、片尾提示、水印和其他图层文字。保留剧情需要的实物文字及其载体，例如信件、招牌和手机屏幕。
 possible_assets 是候选资产，并非出场名单。visible_assets 只返回本镜采样中确实入画的候选编号，
 画外对白、前后镜出现、或当集其他时段出现都不算。人物选实际穿戴的具体造型，能区分时只选对应造型；空镜可返回空数组。
+侧身、背身或面部遮挡时，可以结合该人已确认的剧情身份、可见服装、位置和连续动作绑定现场人物。只听到名字或声音时，不添加未入画的人物。
 无法可靠判断候选和画面对应关系时返回 null。已有候选名可用于称呼角色。动作描述保留穿脱、拿取等情节动作，
 照片、证件或画像中的人物属于道具画面。把静态照片内容与现场人物的动作分开记录，visible_assets 只绑定实际入画的道具和现场人物。
 照片特写写明相纸和可见边缘，照片中的人物只用静态姿态描述。道具拿起、搬动及放回时，原片清楚可见的承托面、握持方式、落点和松手顺序按实际画面记录。遮挡或出画时只记能确认的动作，不推测未见的接触细节。
@@ -168,9 +169,16 @@ def read_batch(config,ask,ep,indices,directory,catalog):
                     raise ServiceFailure("分镜采样图无法写入")
                 pictures.append((f"镜头 {i+1}，{len(frames)} 帧，从左到右再从上到下",file))
                 candidates=candidate_assets(clip,catalog)
+                possible=[]
+                for n,key in enumerate(candidates,1):
+                    asset=catalog[key]
+                    entry=dict(number=n,name=asset["name"],kind=asset["kind"])
+                    role=catalog.get(asset.get("parent"),asset)
+                    if role.get("story_identities"):
+                        entry["story_identity"]=role["story_identities"]
+                    possible.append(entry)
                 rows.append(dict(shot=i+1,seconds=seconds,hard_cuts=[round(frame/FPS,3) for frame in clip.get("internal_cuts",[])],
-                    possible_assets=[dict(number=n,name=catalog[key]["name"],kind=catalog[key]["kind"])
-                                     for n,key in enumerate(candidates,1)]))
+                    possible_assets=possible))
         finally:
             stream.release()
         try:

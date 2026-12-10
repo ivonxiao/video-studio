@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Alert, Breadcrumb, Button, Drawer, Empty, Form, Grid, Input, Layout, Menu, Modal, Progress, Select, Skeleton, Table, Upload,
+  Alert, Breadcrumb, Button, Drawer, Empty, Form, Grid, Input, Layout, Menu, Modal, Progress, Select, Skeleton, Space, Table, Upload, message,
 } from 'antd';
-import {AppstoreOutlined,ArrowRightOutlined,CloudUploadOutlined,ControlOutlined,FileImageOutlined,FolderOpenOutlined,MenuOutlined,PlaySquareOutlined,PlusOutlined,SearchOutlined,VideoCameraFilled} from '@ant-design/icons';
-import {LimitInput} from './attempts.jsx';
+import {AppstoreOutlined,ArrowRightOutlined,BarChartOutlined,CloudUploadOutlined,ControlOutlined,DeleteOutlined,FileImageOutlined,FolderOpenOutlined,MenuOutlined,PlaySquareOutlined,PlusOutlined,SearchOutlined,VideoCameraFilled} from '@ant-design/icons';
+import {AssetMergeLimit,AutoReviewLimits,defaultAssetMergeLimit,defaultAutoReview,LimitInput} from './attempts.jsx';
 import Production from './production.jsx';
 import ModelSettings from './model-settings.jsx';
+import Usage from './usage.jsx';
 import './workbench.css';
 
 const countries = 'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW';
@@ -67,7 +68,7 @@ function sendVideo(projectId, item, onProgress) {
   });
 }
 
-function ProjectList({ projects, onCreate }) {
+function ProjectList({ projects, onCreate, onDelete }) {
   const [query,setQuery]=useState('');
   const filtered=projects.filter(p=>[p.title,targetLabel(p)].some(v=>v.toLowerCase().includes(query.trim().toLowerCase())));
   return (
@@ -84,7 +85,10 @@ function ProjectList({ projects, onCreate }) {
               {title:'剧名',dataIndex:'title',render:(name,p)=><a className="library-title" href={'#/projects/'+p.id}>{name}</a>},
               {title:'分集',dataIndex:'video_count',render:n=>n+' 集'},
               {title:'目标版本',render:(_,p)=>targetLabel(p)},
-              {title:'',width:65,render:(_,p)=><Button type="text" href={'#/projects/'+p.id} icon={<ArrowRightOutlined/>} aria-label={'打开'+p.title}/>}
+              {title:'操作',width:140,render:(_,p)=><Space>
+                <Button type="text" href={'#/projects/'+p.id} icon={<ArrowRightOutlined/>} aria-label={'打开'+p.title}/>
+                <Button type="link" danger onClick={()=>onDelete(p)} aria-label={'删除短剧《'+p.title+'》'}>删除</Button>
+              </Space>}
             ]}/>
         </section>
       ) : (
@@ -102,9 +106,8 @@ function TargetEditor({ project, request, setProject, setDirty, beginRef, upload
   const [notice, setNotice] = useState(null);
   const startOnSave = useRef(false);
   const [limit,setLimit]=useState(3);
-  function directionFor(country, language) {
-    return project.market_directions?.[country + '/' + language] || {characters: '', settings: '', props: ''};
-  }
+  const [assetMergeLimit,setAssetMergeLimit]=useState(defaultAssetMergeLimit);
+  const [autoReviewLimits,setAutoReviewLimits]=useState(defaultAutoReview);
   const locale = Form.useWatch('locale', form) ?? project.locale;
   const options=[...languageOptions];
   if (locale && !options.some((item) => item.value === locale)) {
@@ -119,7 +122,7 @@ function TargetEditor({ project, request, setProject, setDirty, beginRef, upload
       setProject((current) => ({ ...current, country: saved.country, locale: saved.locale, market_directions: saved.market_directions }));
       setDirty(false);
       setNotice({ type: 'success', title: '目标版本已保存' });
-      if (startOnSave.current) await beginRef.current?.(limit);
+      if (startOnSave.current) await beginRef.current?.(limit,autoReviewLimits,assetMergeLimit);
     } catch (failure) {
       setNotice({ type: 'error', title: failure.message });
     } finally {
@@ -133,14 +136,8 @@ function TargetEditor({ project, request, setProject, setDirty, beginRef, upload
       <h2 id="target-title">目标版本</h2>
       <p className="studio-section-note">按目标市场重新选角、设计场景和替换道具。目标语言用于画面文字和对白配音。</p>
       <Form form={form} layout="vertical" requiredMark={false} onFinish={save}
-        onValuesChange={(changes, values) => {
-          setNotice(null); setDirty(true);
-          if ('country' in changes || 'locale' in changes) {
-            form.setFieldValue('art_direction', directionFor(values.country, values.locale));
-          }
-        }}
-        initialValues={{ country: project.country ?? undefined, locale: project.locale ?? undefined,
-          art_direction: directionFor(project.country, project.locale) }}>
+        onValuesChange={() => {setNotice(null); setDirty(true);}}
+        initialValues={{ country: project.country ?? undefined, locale: project.locale ?? undefined }}>
         <Form.Item name="country" label="目标国家或地区" rules={[{ required: true, message: '请选择目标国家或地区' }]}>
           <Select options={countryOptions} showSearch={{ optionFilterProp: 'label' }} placeholder="搜索或选择国家" />
         </Form.Item>
@@ -148,16 +145,11 @@ function TargetEditor({ project, request, setProject, setDirty, beginRef, upload
           <Select options={options} showSearch={{ optionFilterProp: 'label' }}
             placeholder="搜索或选择配音语言" />
         </Form.Item>
-        <details className="art-direction">
-          <summary>全剧转绘设定</summary>
-          <p className="studio-section-note">可填写原剧元素及其目标形象。留空时按目标市场转绘，已填写的设定随本语言版本应用到各集。</p>
-          {[['characters','角色','人物的目标长相、发型与服装'], ['settings','场景','反复出现的地点、建筑与陈设'],
-            ['props','道具','关键物件的造型、标识与剧情线索']].map(([key, title, hint]) =>
-            <Form.Item key={key} name={['art_direction', key]} label={title}>
-              <Input.TextArea placeholder={hint} maxLength={140} showCount autoSize={{minRows:2,maxRows:5}} />
-            </Form.Item>)}
-        </details>
         <div><LimitInput value={limit} onChange={setLimit}/><p className="form-hint">用于新委托。已有版本可在制作总览调整。</p></div>
+        <div><AssetMergeLimit value={assetMergeLimit} onChange={setAssetMergeLimit}/>
+          <p className="form-hint">包含接口重试。设为 0 时关闭跨集资产的模型核查。</p></div>
+        <div><AutoReviewLimits value={autoReviewLimits} onChange={setAutoReviewLimits}/>
+          <p className="form-hint">结论一致时自动应用。全剧上限设为 0 可关闭角色自动复核。</p></div>
         <div className="target-actions">
           <Button type={project.videos.length ? 'default' : 'primary'} htmlType="submit" loading={saving}
             onClick={() => {startOnSave.current = false;}}>保存目标版本</Button>
@@ -288,9 +280,15 @@ export default function Workbench({ request }) {
   const [newId, setNewId] = useState(null);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
+  const [notice, noticeContext] = message.useMessage();
   const [uploading, setUploading] = useState(false);
   const [form] = Form.useForm();
   const parsed=route.match(/^#\/projects\/([a-f0-9-]{36})(?:\/(overview|setup|assets|(delivery)(?:\/([a-f0-9-]{36})\/([a-f0-9-]{36}))?))?\/?$/);
+  const costsRoute=route.match(/^#\/costs(?:\?(.*))?$/);
+  const costParams=new URLSearchParams(costsRoute?.[1]);
   const projectId=parsed?.[1];
   const view=parsed?.[3] || parsed?.[2] || (project?.country && project?.videos.length?'overview':'setup');
   const episodeRoute=parsed?.[5]?{run:parsed[4],episode:parsed[5]}:null;
@@ -302,8 +300,8 @@ export default function Workbench({ request }) {
   }
   const {md:desktop}=Grid.useBreakpoint();
   function navigate(key){
-    if(key==='projects' && uploading)return;
-    window.location.hash=key==='projects'?'/':'/projects/'+projectId+'/'+key;
+    if((key==='projects'||key==='costs') && uploading)return;
+    window.location.hash=key==='projects'?'/':key==='costs'?'/costs':'/projects/'+projectId+'/'+key;
     setMobileNav(false);
   }
 
@@ -315,6 +313,7 @@ export default function Workbench({ request }) {
 
   useEffect(() => {
     let current = true;
+    if (costsRoute) return;
     setLoading(true);
     setError(null);
     setDirty(false);
@@ -327,7 +326,7 @@ export default function Workbench({ request }) {
       if (current) setLoading(false);
     });
     return () => { current = false; };
-  }, [projectId, request]);
+  }, [projectId, request, Boolean(costsRoute)]);
 
   function startProject() {
     form.resetFields();
@@ -349,6 +348,30 @@ export default function Workbench({ request }) {
     }
   }
 
+  function confirmDelete(target) {
+    setDeleteError(null);
+    setDeleteTarget(target);
+  }
+
+  async function deleteProject() {
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await request('/api/projects/' + deleteTarget.id, 'DELETE');
+      setProjects(current => current.filter(item => item.id !== deleteTarget.id));
+      if (projectId === deleteTarget.id) {
+        setProject(null);
+        navigate('projects');
+      }
+      setDeleteTarget(null);
+      notice.success({content:'已删除《'+deleteTarget.title+'》',duration:10});
+    } catch (failure) {
+      setDeleteError(failure.message);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   const sections=[
     {key:'overview',icon:<AppstoreOutlined/>,label:'制作总览'},
     {key:'setup',icon:<CloudUploadOutlined/>,label:'素材与目标'},
@@ -358,25 +381,33 @@ export default function Workbench({ request }) {
   const sectionName=sections.find(s=>s.key===view)?.label;
   const rail=<><div className="brand-block"><span className="brand-mark"><VideoCameraFilled/></span>
     <div><strong>Video Studio</strong><small>短剧转绘工作台</small></div></div>
-    <nav aria-label="工作台导航"><Menu mode="inline" selectedKeys={[projectId?view:'projects']} onClick={({key})=>navigate(key)}
-      items={[{key:'projects',icon:<FolderOpenOutlined/>,label:'短剧项目',disabled:uploading},...(projectId?[{type:'group',label:'当前项目',children:sections}]:[])]}/></nav>
+    <nav aria-label="工作台导航"><Menu mode="inline" selectedKeys={[costsRoute?'costs':projectId?view:'projects']} onClick={({key})=>navigate(key)}
+      items={[{key:'projects',icon:<FolderOpenOutlined/>,label:'短剧项目',disabled:uploading},
+        {key:'costs',icon:<BarChartOutlined/>,label:'成本分析',disabled:uploading},
+        ...(projectId?[{type:'group',label:'当前项目',children:sections}]:[])]}/></nav>
     <Button type="text" className="rail-settings" onClick={()=>openModel()} icon={<ControlOutlined/>}>模型配置</Button></>;
   return (
     <Layout className="studio-shell console-shell">
+      {noticeContext}
       {desktop && <Layout.Sider width={212} theme="light" className="console-rail">{rail}</Layout.Sider>}
       <Drawer placement="left" size={240} title="工作台导航" open={!desktop&&mobileNav} onClose={()=>setMobileNav(false)} styles={{body:{padding:0}}}>{rail}</Drawer>
       <Layout className="console-body"><Layout.Header className="console-top">
         {!desktop&&<Button type="text" icon={<MenuOutlined/>} aria-label="打开导航" onClick={()=>setMobileNav(true)}/>}
-        <Breadcrumb items={[{title:<a href="#/" onClick={e=>uploading&&e.preventDefault()}>短剧项目</a>},...(projectId&&project?[{title:project.title},{title:sectionName}]:[])]}/>
+        <Breadcrumb items={costsRoute?[{title:'成本分析'}]:[{title:<a href="#/" onClick={e=>uploading&&e.preventDefault()}>短剧项目</a>},...(projectId&&project?[{title:project.title},{title:sectionName}]:[])]}/>
       </Layout.Header><Layout.Content className="studio-main">
-        {error && <Alert type="error" showIcon title={error} />}
-        {loading && <Skeleton active />}
-        {!loading && !error && !projectId && <ProjectList projects={projects} onCreate={startProject} />}
+        {costsRoute && <Usage request={request} runId={costParams.get('run')} projectId={costParams.get('project')}
+          settingsOpen={Boolean(modelPanel)}/>}
+        {!costsRoute && error && <Alert type="error" showIcon title={error} />}
+        {!costsRoute && loading && <Skeleton active />}
+        {!costsRoute && !loading && !error && !projectId && <ProjectList projects={projects} onCreate={startProject} onDelete={confirmDelete} />}
         {!loading && !error && project && project.id === projectId && (
           <>
             <div className="studio-heading studio-detail-heading">
               <div><h1>{episodeRoute?'分集工作台':view==='overview'?project.title:sectionName}</h1><p>{view==='overview'?'整剧制作总览':project.title} · {targetLabel(project)} · {project.videos.length} 集</p></div>
-              {view==='overview' && <Button icon={<CloudUploadOutlined/>} onClick={()=>navigate('setup')}>管理素材</Button>}
+              {(view==='overview' || view==='setup') && <Space wrap>
+                {view==='overview' && <Button icon={<CloudUploadOutlined/>} onClick={()=>navigate('setup')}>管理素材</Button>}
+                <Button danger icon={<DeleteOutlined/>} disabled={uploading} onClick={()=>confirmDelete(project)}>删除整部剧</Button>
+              </Space>}
             </div>
             <div hidden={view==='setup'}><Production key={'production-' + project.id} project={project} request={request}
               uploading={uploading} dirty={dirty} beginRef={beginRef} view={view} episodeRoute={episodeRoute} navigate={navigate} openModel={openModel} /></div>
@@ -402,6 +433,13 @@ export default function Workbench({ request }) {
           </Form.Item>
         </Form>
         {formError && <Alert type="error" showIcon title={formError} />}
+      </Modal>
+      <Modal title={deleteTarget ? '删除《'+deleteTarget.title+'》？' : undefined} open={!!deleteTarget}
+        okText={deleting ? '正在删除…' : '删除整部剧'} cancelText="取消" confirmLoading={deleting}
+        closable={!deleting} keyboard={!deleting} okButtonProps={{danger:true}} cancelButtonProps={{disabled:deleting}}
+        onOk={deleteProject} onCancel={()=>{ if (!deleting) setDeleteTarget(null); }}>
+        <p>将永久删除工作台中的这个项目，以及所有分集原片、制作版本、资产图、分镜和成片。此操作无法撤销。</p>
+        {deleteError && <Alert type="error" showIcon title={deleteError} />}
       </Modal>
     </Layout>
   );

@@ -62,8 +62,14 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
   const editable=Boolean(run.restart_options?.redraw);
   const resetsStoryboard=run.restart_options?.reset_redraw;
   const queuedIds=run.queued_redraw_ids||[];
-  const activeIds=new Set([run.redrawing_image,...queuedIds].filter(Boolean));
-  const acceptingRedraws=editable||Boolean(run.redrawing_image&&!run.stop_requested&&['queued','running'].includes(run.state));
+  const activeRedrawIds=new Set(run.active_redraw_ids||(run.redrawing_image?[run.redrawing_image]:[]));
+  const generatingIds=new Set(run.generating_asset_ids||[]);
+  const activeIds=new Set([...activeRedrawIds,...queuedIds]);
+  const batchIds=new Set(run.redraw_batch_ids||[]);
+  if(run.asset_image_batch)for(const item of Object.values(run.board.images)){
+    if(item.status==='pending'&&(!batchIds.size||batchIds.has(item.id)))activeIds.add(item.id);
+  }
+  const acceptingRedraws=editable||Boolean((run.redrawing_image||run.asset_image_batch)&&!run.stop_requested&&['queued','running'].includes(run.state));
   function canRedraw(item){
     return item&&acceptingRedraws&&(isReady(item)||item.status==='pending'||item.status==='waiting_base'&&(run.board.released||item.photo_people?.length))&&!activeIds.has(item.id)
       &&item.refs.every(id=>run.board.images[id]?.status==='approved'&&!activeIds.has(id))
@@ -222,12 +228,14 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     const appearance=character&&!parent&&origin?.appearance;
     const sourceLabel=character&&!parent?'原片剧情证据':origin?.manual_reference?'已校正的原片截图':'原片候选截图';
     const canGenerate=canRedraw(item);
-    const current=currentImageId===item.id;
+    const current=currentImageId===item.id||generatingIds.has(item.id);
     const photoRoles=item.photo_people?.length?
       item.refs.map(id=>run.board.images[id]).filter(role=>role&&role.status!=='approved'):[];
     const photoStep=photoApprovalStep(item,run.board.images);
     const alternatives=item.alternative_versions||(item.previous_version?[{version:item.previous_version}]:[]);
-    const redrawState=queuedIds.includes(item.id)?'queued':redraw?.image_id===item.id?redraw.state:item.redraw_status?.state;
+    const redrawState=queuedIds.includes(item.id)?'queued':activeRedrawIds.has(item.id)?
+      (run.stop_requested?'stopping':run.state==='uncertain'?'uncertain':generatingIds.has(item.id)?'running':'queued'):
+      item.redraw_status?.state;
     const waitingForRedraw=['queued','running','stopping','uncertain'].includes(redrawState);
     const status=current?(run.state==='queued'?'已排队':ready?'正在重新生成':'正在生成'):statuses[item.status]||item.status;
     return <article key={item.id} id={'asset-design-'+item.id} tabIndex={-1} aria-label={item.name||'镜头构图'}
@@ -266,7 +274,7 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
         <p>照片中的角色 · {role.name}</p>
         {role.status==='ready'&&<div className="proof-refs"><Reference href={base+'/images/'+role.version} label={role.name+'的基础形象'}/></div>}
         <Space wrap>
-          {activeIds.has(role.id)?<Tag role="status">{role.id===run.redrawing_image&&run.state==='running'?'基础形象生成中':'基础形象已排队'}</Tag>:
+          {activeIds.has(role.id)?<Tag role="status">{generatingIds.has(role.id)&&run.state==='running'?'基础形象生成中':'基础形象已排队'}</Tag>:
             role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>approve(role)}>核准{role.name}的形象</Button>:
             <Button size="small" disabled={busy||!canRedraw(role)} onClick={()=>openRedraw(role)}>生成{role.name}的基础形象</Button>}
         </Space>

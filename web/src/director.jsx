@@ -70,8 +70,6 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
   const [target,setTarget]=useState('');
   const [filter,setFilter]=useState('all');
   const [newLook,setNewLook]=useState('');
-  const [binding,setBinding]=useState('');
-  const [assetUri,setAssetUri]=useState('');
   const [reference,setReference]=useState(null);
   const [evidenceCase,setEvidenceCase]=useState(null);
   const [pendingReference,setPendingReference]=useState(null);
@@ -287,11 +285,6 @@ export default function Director({run,path,request,act,busy,openModel,currentIma
         {plannedCount>0 ? <Button type="primary" disabled={busy || !!issue} onClick={()=>command('execute')}>确认计划，生成 {plannedCount} 张资产图</Button>
         : <Alert type="warning" title="当前没有可用资产，请核对原片并补录出场证据。"/>}</>}
       {ready && !board.released && ['art','production'].includes(agent.phase) && <>
-        <details><summary>绑定方舟素材库参考（选填）</summary><p>账户要求真人形象预登记时，将对应定稿在方舟获得的 asset:// 地址绑定到具体造型。</p>
-          <Space wrap><Select aria-label="选择定稿" placeholder="选择定稿" style={{minWidth:160}} value={binding||undefined}
-            options={images.map(i=>({value:i.id,label:i.name}))} onChange={id=>{setBinding(id);setAssetUri(images.find(i=>i.id===id)?.provider_asset||'');}}/>
-            <Input aria-label="方舟素材 URI" placeholder="asset://…" value={assetUri} onChange={e=>setAssetUri(e.target.value)}/>
-            <Button disabled={!binding} loading={busy} onClick={()=>act(base+'/assets/'+binding+'/binding',{revision:board.revision,asset_uri:assetUri.trim()})}>保存绑定</Button></Space></details>
         <p>确认资产定稿后，工作台将准备原文、目标语言台词和分镜提示词，供你逐段审阅。</p>
         <Button type="primary" loading={busy} disabled={pendingCharacters>0} onClick={()=>command('release')}>确认定稿，准备分镜</Button></>}
       {agent.phase==='production' && <p>全剧计划 {total} 个视频任务{agent.vision?' · 视觉抽检已通过 '+reviewed+' 段，待人工复核 '+flagged+' 段':' · 人工逐镜复核'}</p>}

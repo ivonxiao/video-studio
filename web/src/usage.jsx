@@ -117,6 +117,9 @@ function CallDetail({row}) {
     {row.token_limit>0&&(row.input_rate!=null||row.cached_input_rate!=null||row.output_rate!=null)&&<p>
       {rateLabel}（每百万 tokens）{row.currency} · 未命中输入 {amount(row.input_rate)} · 缓存命中 {amount(row.cached_input_rate)} · 输出 {amount(row.output_rate)}</p>}
     {row.duration_ms!=null&&<p>请求耗时 {amount(row.duration_ms)} 毫秒</p>}
+    {(row.http_status!=null||row.error_code)&&<p>
+      {[row.http_status!=null&&`HTTP 状态码 ${row.http_status}`,row.error_code&&`供应商错误码 ${row.error_code}`].filter(Boolean).join(' · ')}
+    </p>}
     {row.finish_reason&&<p>结束原因 {row.finish_reason}</p>}
     {row.failure_detail&&<Alert type="error" showIcon title={row.failure_detail}/>}
   </div>;

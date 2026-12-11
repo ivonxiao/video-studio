@@ -37,6 +37,7 @@ MEDIA_COLUMNS = {
     "duration_source": "TEXT", "variant": "TEXT", "input_text_tokens": "BIGINT", "input_image_tokens": "BIGINT",
     "price_snapshot": "TEXT", "served_model": "TEXT", "project_id": "TEXT", "project_title": "TEXT",
     "cached_input_rate": "DOUBLE PRECISION", "profile_id": "TEXT", "price_source": "TEXT",
+    "http_status": "INTEGER", "error_code": "TEXT",
 }
 TOKEN_RATES = ("input_rate","cached_input_rate","output_rate")
 TOKEN_METRICS = """sum(input_tokens) AS input_tokens, sum(cached_tokens) AS cached_tokens,

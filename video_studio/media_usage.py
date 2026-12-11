@@ -118,12 +118,12 @@ def provider_usage(body, *, seconds=None, quantity=None):
     usage = usage if isinstance(usage, dict) else {}
     inputs = number(usage.get("input_tokens"), usage.get("prompt_tokens"), integer=True)
     outputs = number(usage.get("output_tokens"), usage.get("completion_tokens"), integer=True)
-    total = number(usage.get("total_tokens"), integer=True)
+    total = number(usage.get("total_tokens"), usage.get("video_tokens"), integer=True)
     if total is None and inputs is not None and outputs is not None:
         total = inputs + outputs
     details = usage.get("input_tokens_details")
     details = details if isinstance(details, dict) else {}
-    duration = number(usage.get("duration"), usage.get("output_video_duration"), usage.get("seconds"),
+    duration = number(usage.get("duration"), usage.get("output_video_duration"), usage.get("video_seconds"), usage.get("seconds"),
                       body.get("duration"), output.get("duration"))
     return dict(input_tokens=inputs, output_tokens=outputs, total_tokens=total,cached_tokens=cached_input_tokens(usage),
                 input_image_tokens=number(details.get("image_tokens"), integer=True),

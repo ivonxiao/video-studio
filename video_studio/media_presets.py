@@ -8,15 +8,14 @@ from pydantic import AfterValidator, Field, SecretStr, StringConstraints, model_
 from .domain import StrictModel
 from .media_usage import MediaKind, MediaPrice
 from .render_services import MediaProfile
-from .video_models import MODELS, VideoFamily
-
+from .video_models import MODELS, VideoFamily, VideoProtocol
 
 class PresetConnection(StrictModel):
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     base_url: Annotated[str, StringConstraints(max_length=2048), AfterValidator(MediaProfile.valid_base)]
     api_key: SecretStr | None = None
     image_provider: Literal["seedream", "gpt-image"] | None = None
-    video_protocol: Literal["ark", "wan", "minimax"] | None = None
+    video_protocol: VideoProtocol | None = None
 
 
 class PresetSave(StrictModel):
@@ -25,7 +24,7 @@ class PresetSave(StrictModel):
     family: VideoFamily | None = None
     id: UUID | None = None
     expected_model_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
-    connection: PresetConnection | None = None
+    connection: PresetConnection
     price: MediaPrice | None = None
     clear_price: bool = False
 
@@ -37,12 +36,11 @@ class PresetSave(StrictModel):
             raise ValueError("当前模型不支持这个计费单位")
         if self.price is not None and self.clear_price:
             raise ValueError("请先选择保存或清空单价")
-        if self.connection:
-            if (self.kind == "image") != (self.connection.image_provider is not None):
-                raise ValueError("请为图片配置选择接口类型")
-            protocol=self.connection.video_protocol
-            if protocol and (self.kind!="video" or protocol not in {"ark", MODELS[self.family].connection}):
-                raise ValueError("接口协议与模型系列不匹配")
+        if (self.kind == "image") != (self.connection.image_provider is not None):
+            raise ValueError("请为图片配置选择接口类型")
+        protocol=self.connection.video_protocol
+        if protocol and (self.kind!="video" or protocol not in {"ark","openrouter",MODELS[self.family].connection}):
+            raise ValueError("接口协议与模型系列不匹配")
         return self
 
     def connection_profile(self):
@@ -51,8 +49,7 @@ class PresetSave(StrictModel):
             model=MODELS[self.family]
             route=model.connection
             fields={"video_family":self.family,model.field:connection.model,route+"_base":connection.base_url}
-            if route in {"wan","minimax"}:
-                fields[route+"_protocol"]=connection.video_protocol or route
+            fields[model.protocol_field]=connection.video_protocol or (None if route=="video" else route)
             return MediaProfile(**fields)
         if self.kind=="image":
             if connection.image_provider=="seedream":
@@ -67,8 +64,8 @@ def snapshot(profile, kind, family=None):
         current = profile.model_copy(update={"video_family": family})
         fields = {"video_family": family, route.field: current.video_model(),
                   route.connection + "_base": current.video_url()}
-        if route.connection in {"wan", "minimax"}:
-            fields[route.connection + "_protocol"] = current.video_protocol()
+        if (protocol:=getattr(current,route.protocol_field)) is not None:
+            fields[route.protocol_field]=protocol
         return fields, current.video_service()
     if kind == "image":
         service = "ark" if profile.image_provider == "seedream" else "openai"

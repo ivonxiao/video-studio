@@ -464,6 +464,14 @@ class AgentTest(TestCase):
                         self.assertEqual(run["state"],"storyboard_review")
                     self.assertEqual(services.visual,0)
                     versions_url=prompt_url.rsplit("/",1)[0]+"/versions"
+                    blocked=client.post(versions_url,json=dict(revision=run["board"]["revision"]))
+                    self.assertEqual(blocked.status_code,409)
+                    self.assertIn("配置视频接口",blocked.json()["detail"])
+                    presets="/api/production/media-presets"
+                    preset=client.put(presets,json=dict(kind="video",family="seedance-2.0",name="测试视频配置",
+                        connection=dict(model="video-test",base_url="https://video.example/v3",api_key="test"))
+                    ).raise_for_status().json()["id"]
+                    client.post(f"{presets}/{preset}/activate").raise_for_status()
                     held,release=Event(),Event()
                     both_held=Event()
                     awaiting=set()

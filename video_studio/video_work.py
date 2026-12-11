@@ -260,7 +260,8 @@ def render_requests(manager,run,directory):
         check_run_active()
         ep,i,_=segment_versions.locate(run,req["episode"],req["start"])
         with manager.store.connect() as conn:
-            profile=manager.profile(conn).for_production(run).for_video_task(req.get("profile"))
+            conn.execute("BEGIN")
+            profile=manager.video_profile_for(conn,run).for_video_task(req.get("profile"))
             keys=manager.video_keys_for(conn,run,profile)
         if not keys.get(profile.video_service()) or not profile.video_url() or not profile.video_model():
             raise native_av.MissingServices("video")

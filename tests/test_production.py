@@ -18,6 +18,8 @@ import numpy as np
 from fastapi.testclient import TestClient
 from video_studio.admin import create_app
 from video_studio import currency, native_av, render_media, storyboard
+from video_studio.media_presets import PresetSave
+from video_studio.projects import ProjectStore
 from video_studio.productions import Production, UnknownSubmission
 from video_studio.render_services import ImageRejected, MediaProfile, MediaServices, Rejected, ServiceFailure
 
@@ -66,6 +68,12 @@ class TestServices:
 
 
 class ProductionTest(unittest.TestCase):
+    @staticmethod
+    def enable_test_video(manager):
+        preset=manager.save_media_preset(PresetSave(kind="video",name="测试视频配置",family="seedance-2.0",
+            connection=dict(model="test-model",base_url="https://video.example/v3",api_key="test-key")))
+        manager.activate_media_preset(preset["id"])
+
     def test_wearable_state_does_not_invent_actions_or_backfill_an_unobserved_state(self):
         from video_studio import wearable_continuity
 
@@ -730,10 +738,10 @@ class ProductionTest(unittest.TestCase):
                  agent=dict(phase="completed",assets=[],staging=[],events=[]),episodes=[episode])
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
             with TestClient(create_app(),base_url="http://localhost") as client,patch.object(Production,"launch") as launch:
+                self.enable_test_video(Production(ProjectStore(Path(tmp))))
                 with closing(sqlite3.connect(Path(tmp)/"projects.sqlite3")) as conn,conn:
                     conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                     conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
-                client.put("/api/production/services",json=dict(ark_key="test",seedance_20_model="test")).raise_for_status()
                 base=f"/api/projects/{pid}/productions/{rid}"
                 ep_path=base+f"/episodes/{eid}"
                 changed="Isn't that Meixia Zhao?"
@@ -1012,7 +1020,7 @@ class ProductionTest(unittest.TestCase):
                 self.assertEqual(reading["episodes"],run["episodes"])
                 self.assertEqual(reading["state"],"queued")
 
-    def test_switch_asset_version_restores_bindings_and_matching_photo_without_restarting_video(self):
+    def test_switch_asset_version_restores_matching_photo_without_restarting_video(self):
         pid,rid,eid,actor,photo,old_cast,new_cast,old_photo,new_photo=[str(uuid4()) for _ in range(9)]
         actor_item=dict(id=actor,kind="characters",name="许宁",status="approved",refs=[],version=new_cast,
                         provider_asset="asset://new-cast",casting_profile=dict(version=new_cast,grooming="short"),
@@ -1051,7 +1059,7 @@ class ProductionTest(unittest.TestCase):
             self.assertEqual(switch(actor,old_cast,6).status_code,409)
             picked=switch(actor,old_cast,7).raise_for_status().json()
             assets=picked["board"]["images"]
-            self.assertEqual(assets[actor]["provider_asset"],"asset://old-cast")
+            self.assertNotIn("provider_asset",assets[actor])
             self.assertEqual(assets[actor]["casting_profile"]["grooming"],"long")
             self.assertEqual(assets[actor]["status"],"approved")
             self.assertEqual(assets[photo]["status"],"pending")
@@ -1061,10 +1069,11 @@ class ProductionTest(unittest.TestCase):
             self.assertEqual(picked["board"]["images"][photo]["photo_composition"],"old print")
             self.assertEqual(picked["board"]["images"][photo]["status"],"approved")
             picked=switch(actor,new_cast,9).raise_for_status().json()
-            self.assertEqual(picked["board"]["images"][actor]["provider_asset"],"asset://new-cast")
+            self.assertNotIn("provider_asset",picked["board"]["images"][actor])
             switch(photo,new_photo,10).raise_for_status()
             with closing(sqlite3.connect(db)) as conn:
                 updated=Production.read(conn,rid,pid)
+            self.assertNotIn("provider_asset",updated["board"]["images"][actor])
             self.assertEqual(updated["episodes"],[episode])
             self.assertEqual(updated["state"],"completed")
             launch.assert_not_called()
@@ -1204,6 +1213,7 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual((images[other]["version"],images[prop]["version"]),(other,prop))
         manager=MagicMock()
         manager.profile.return_value=MediaProfile(seedream_model="image-test")
+        manager.video_profile_for.return_value=manager.profile.return_value
         manager.keys.return_value={"ark":"test"}
         manager.settings.return_value.public_llm.return_value=None
         def finish(_manager,_run,_folder,_svc,item):
@@ -1702,13 +1712,19 @@ class ProductionTest(unittest.TestCase):
                 "message":"Unsupported duration. token=test-credential"}},headers={"x-request-id":"r123"}),
              ("BadInput","Unsupported duration","参数 duration","请求 ID r123")),
             (httpx.Response(400,text="Unsupported reference format"),("Unsupported reference format",)),
-            (httpx.Response(400,html="<html>gateway</html>"),("接口未提供错误说明",))]
+            (httpx.Response(400,html="<html>gateway</html>"),("接口未提供错误说明",)),
+            (httpx.Response(408,json={"error":{"code":"request_timeout","message":"Generation timed out"}}),
+             ("request_timeout","Generation timed out")),
+            (httpx.Response(502,text="Bad gateway"),("Bad gateway",))]
         for response,expected in cases:
             with self.subTest(expected=expected),patch("video_studio.render_services.httpx.post",return_value=response):
+                manager=SimpleNamespace(save=lambda _:None)
+                job={}
                 with self.assertRaises(Rejected) as caught:
-                    service.submit_video("prompt",[],5,"9:16")
+                    Production.submit_once(manager,{},job,"task",lambda:service.submit_video("prompt",[],5,"9:16"))
+                self.assertNotIn("submitting",job)
                 message=str(caught.exception)
-                for value in ("HTTP 400","relay-mini",*expected):self.assertIn(value,message)
+                for value in (f"HTTP {response.status_code}","relay-mini",*expected):self.assertIn(value,message)
                 self.assertNotIn("test-credential",message)
                 self.assertNotIn("<html>",message)
 
@@ -1839,6 +1855,61 @@ class ProductionTest(unittest.TestCase):
                 with self.assertRaises(ServiceFailure):
                     cfg.model_copy(update={service+"_base":"https://another.example"}).for_video_task(snapshot)
 
+    def test_openrouter_video_submits_references_and_polls_the_configured_endpoint(self):
+        model="bytedance/seedance-2.0-mini"
+        for base,endpoint,protocol in (
+            ("https://relay.example","https://relay.example/v1/videos","openrouter"),
+            ("https://another.example/service/api/v1","https://another.example/service/api/v1/videos","openrouter"),
+            ("https://legacy.example/v1/videos","https://legacy.example/v1/videos",None),
+        ):
+            with self.subTest(base=base), TemporaryDirectory() as tmp:
+                profile=MediaProfile(video_family="seedance-2.0-mini",video_base=base,seedance_mini_model=model,
+                                     seedance_protocol=protocol)
+                service=MediaServices(profile,{"video":"test-key"})
+                self.assertEqual(profile.for_video_task(profile.video_snapshot()).video_protocol(),"openrouter")
+                self.assertFalse(profile.uses_seedance_asset_library())
+                local=Path(tmp)/"character.png"
+                image=b"\x89PNG-reference"
+                local.write_bytes(image)
+                scene="https://images.example/scene.jpg"
+                with patch("httpx.post",return_value=httpx.Response(202,json={"id":"job-1","status":"pending"})) as post:
+                    self.assertEqual(service.submit_video("分镜",[local,scene],8,"9:16"),"job-1")
+                    post.assert_called_once_with(endpoint,headers={"Authorization":"Bearer test-key"},timeout=180,json={
+                        "model":model,"prompt":"分镜","generate_audio":True,"duration":8,"resolution":"480p","aspect_ratio":"9:16",
+                        "input_references":[{"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(image).decode()}},
+                                            {"type":"image_url","image_url":{"url":scene}}],
+                    })
+                usage={}
+                service.ledger=SimpleNamespace(video_call=lambda *_:dict(id=1,status="pending",requested_seconds=8),
+                                               finish_media=lambda _,values:usage.update(values))
+                mirror="https://cdn.example/output.mp4"
+                upstream="https://upstream.example/output.mp4"
+                with patch("httpx.Client") as client, patch("video_studio.render_services.time.sleep"):
+                    get=client.return_value.__enter__.return_value.get
+                    get.side_effect=[httpx.Response(200,json={"status":"queued"}),httpx.Response(200,json={
+                        "status":"completed","mirror_urls":[mirror],"unsigned_urls":[upstream],
+                        "usage":{"video_tokens":12345,"video_seconds":6},
+                    })]
+                    self.assertEqual(service.await_video("job-1"),mirror)
+                    self.assertEqual(get.call_count,2)
+                    self.assertEqual(get.call_args.args,(endpoint+"/job-1",))
+                    self.assertEqual(get.call_args.kwargs["headers"],{"Authorization":"Bearer test-key"})
+                    self.assertEqual((usage["total_tokens"],usage["media_seconds"],usage["status"]),(12345,6,"success"))
+                    get.side_effect=None
+                    get.return_value=httpx.Response(200,json={"status":"completed","mirror_urls":[],"unsigned_urls":[upstream]})
+                    self.assertEqual(service.await_video("job-2"),upstream)
+                    get.return_value=httpx.Response(200,json={"status":"failed","error":{"code":"expired","message":"Generation timed out"}})
+                    with self.assertRaisesRegex(Rejected,"expired.*Generation timed out"):
+                        service.await_video("job-3")
+                with patch("httpx.stream") as stream:
+                    stream.return_value.__enter__.return_value=httpx.Response(200,content=b"video")
+                    target=Path(tmp)/"download.mp4"
+                    service.download(endpoint+"/job-1/content",target)
+                    self.assertEqual(stream.call_args.kwargs["headers"],{"Authorization":"Bearer test-key"})
+                    service.download(upstream,target)
+                    self.assertIsNone(stream.call_args.kwargs["headers"])
+        self.assertEqual(profile.model_copy(update={"seedance_protocol":"ark"}).video_protocol(),"ark")
+
     def test_fzyinghe_registers_only_characters_and_reuses_uploaded_public_references(self):
         from botocore.exceptions import ClientError
         from video_studio.seedance_gateway import GatewayReference, SeedanceAssetLibrary
@@ -1869,10 +1940,13 @@ class ProductionTest(unittest.TestCase):
                 cos.return_value.head_object.side_effect=[missing,missing,{}]
                 with self.assertRaisesRegex(Rejected,"HTTPS 公网地址"):
                     services.submit_video("prompt",[character],13,"9:16")
+                library=SeedanceAssetLibrary(services,root)
+                with self.assertRaisesRegex(Rejected,"需要本地图片或 HTTPS 公网地址"):
+                    library.prepare([GatewayReference("asset://manual",True)])
                 references=[GatewayReference(character,True),GatewayReference(scenery,False),
-                            GatewayReference("asset://manual",True),GatewayReference(prop,False)]
-                refs=SeedanceAssetLibrary(services,root).prepare(references)
-                self.assertEqual(refs,["asset://ref-1",signed,"asset://manual",signed])
+                            GatewayReference(prop,False)]
+                refs=library.prepare(references)
+                self.assertEqual(refs,["asset://ref-1",signed,signed])
                 self.assertEqual(SeedanceAssetLibrary(services,root).prepare(references),refs)
                 self.assertEqual(services.submit_video("prompt",refs,13,"9:16"),"task-1")
             self.assertEqual(cos.return_value.put_object.call_count,2)
@@ -1892,17 +1966,20 @@ class ProductionTest(unittest.TestCase):
             self.assertNotIn("base64",json.dumps(payload))
             self.assertFalse(profile.model_copy(update={"video_base":"https://fzyinghe.com.example"}).uses_seedance_asset_library())
 
-    def test_gateway_reference_plan_uses_prebound_assets_only_for_characters(self):
+    def test_video_reference_plan_ignores_legacy_asset_bindings(self):
         with TemporaryDirectory() as tmp:
             folder=Path(tmp)/"episode"
             roles=["characters","props","settings"]
             images={str(i):dict(kind=role,status="approved",name=role,provider_asset=f"asset://{role}",
                                version=str(uuid4())) for i,role in enumerate(roles)}
             run=dict(video_family="seedance-2.0-mini",board=dict(images=images))
-            refs,_,_,_=native_av.video_reference_plan(run,{},folder,dict(asset_ids=list(images),shots=[]),0,gateway=True)
-            self.assertEqual([ref.character for ref in refs],[True,False,False])
-            self.assertEqual(refs[0].source,"asset://characters")
-            self.assertTrue(all(isinstance(ref.source,Path) for ref in refs[1:]))
+            job=dict(asset_ids=list(images),shots=[])
+            paths=[storyboard.image_file(folder.parent,image) for image in images.values()]
+            direct_refs,_,_,_=native_av.video_reference_plan(run,{},folder,job,0)
+            self.assertEqual(direct_refs,paths)
+            gateway_refs,_,_,_=native_av.video_reference_plan(run,{},folder,job,0,gateway=True)
+            self.assertEqual([ref.character for ref in gateway_refs],[True,False,False])
+            self.assertEqual([ref.source for ref in gateway_refs],paths)
 
     def test_gateway_bulk_prepares_scope_before_starting_any_new_video(self):
         from threading import Lock
@@ -1959,7 +2036,6 @@ class ProductionTest(unittest.TestCase):
 
     def test_episode_export_uses_selected_takes_before_full_drama_delivery(self):
         from video_studio import segment_versions
-        from video_studio.projects import ProjectStore
 
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
             with TestClient(create_app(),base_url="http://localhost") as client:
@@ -2008,8 +2084,6 @@ class ProductionTest(unittest.TestCase):
 
     def test_episodes_complete_independently_without_manual_review(self):
         from video_studio import director, video_work
-        from video_studio.projects import ProjectStore
-        from video_studio.render_services import MediaEdit
 
         with TemporaryDirectory() as tmp:
             store=ProjectStore(Path(tmp))
@@ -2027,7 +2101,7 @@ class ProductionTest(unittest.TestCase):
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"scope",run["state"],json.dumps(run)))
-            manager.save_keys(MediaEdit(ark_key="test-key",seedance_20_model="test-model"))
+            self.enable_test_video(manager)
             seen=[]
             def render(_manager,_run,ep,_folder,_services):
                 seen.append(ep["id"])
@@ -2055,8 +2129,6 @@ class ProductionTest(unittest.TestCase):
 
     def test_regenerate_episode_submits_only_selected_episode_and_keeps_old_video_versions(self):
         from video_studio import director, segment_versions
-        from video_studio.projects import ProjectStore
-        from video_studio.render_services import MediaEdit
 
         with TemporaryDirectory() as tmp:
             store=ProjectStore(Path(tmp))
@@ -2084,7 +2156,7 @@ class ProductionTest(unittest.TestCase):
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"redo",run["state"],json.dumps(run)))
-            manager.save_keys(MediaEdit(ark_key="test-key",seedance_20_model="test-model"))
+            self.enable_test_video(manager)
             services=TestServices()
             def submit(_prompt,_refs,duration,_ratio):
                 key=str(uuid4())
@@ -2160,7 +2232,7 @@ class ProductionTest(unittest.TestCase):
                      episodes=[ep])
             base=f"/api/projects/{pid}/productions/{rid}"
             with TestClient(create_app(),base_url="http://localhost") as client,patch.object(Production,"launch") as launch:
-                client.put("/api/production/services",json=dict(ark_key="test-key",seedance_20_model="test-model")).raise_for_status()
+                self.enable_test_video(Production(ProjectStore(Path(tmp))))
                 with closing(sqlite3.connect(Path(tmp)/"projects.sqlite3")) as conn:
                     with conn:
                         conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
@@ -2205,7 +2277,6 @@ class ProductionTest(unittest.TestCase):
     def test_global_video_concurrency_settings_and_shared_slots(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event,Lock
-        from video_studio.projects import ProjectStore
         from video_studio.video_work import video_slot
 
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
@@ -2252,8 +2323,6 @@ class ProductionTest(unittest.TestCase):
         from threading import Lock
         from video_studio import segment_versions, video_work
         from video_studio.productions import Resume
-        from video_studio.projects import ProjectStore
-        from video_studio.render_services import MediaEdit
 
         with TemporaryDirectory() as tmp:
             store=ProjectStore(Path(tmp))
@@ -2268,7 +2337,7 @@ class ProductionTest(unittest.TestCase):
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects (id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"takes",run["state"],json.dumps(run)))
-            manager.save_keys(MediaEdit(ark_key="test",seedance_20_model="model"))
+            self.enable_test_video(manager)
             attempts=[]
             lock=Lock()
             def fake_render(checkpoint,local_run,local_ep,_folder,job,index,_cues,_services):
@@ -2311,7 +2380,8 @@ class ProductionTest(unittest.TestCase):
         manager=SimpleNamespace(save=lambda r:None)
         job={}
         def fail():raise httpx.ReadTimeout("lost receipt")
-        with self.assertRaises(UnknownSubmission):Production.submit_once(manager,{},job,"task",fail)
+        with self.assertRaisesRegex(UnknownSubmission,"等待视频接口响应超时"):
+            Production.submit_once(manager,{},job,"task",fail)
         self.assertEqual(job,{"submitting":"task"})
 
     def test_release_requires_approved_design(self):
@@ -2322,7 +2392,6 @@ class ProductionTest(unittest.TestCase):
             storyboard.edit(run,storyboard.DesignEdit(revision=2,action="release"))
 
     def test_saved_assets_waiting_for_speech_move_to_image_planning(self):
-        from video_studio.projects import ProjectStore
         with TemporaryDirectory() as tmp:
             store=ProjectStore(Path(tmp))
             manager=Production(store)
@@ -2347,7 +2416,6 @@ class ProductionTest(unittest.TestCase):
             self.assertFalse(saved.get("dialogue_plan_pending"))
 
     def test_unsubmitted_local_plan_is_replaced_and_archived_without_a_model_call(self):
-        from video_studio.projects import ProjectStore
         from video_studio.art_direction import ArtDirection
         with TemporaryDirectory() as tmp:
             store=ProjectStore(Path(tmp)); manager=Production(store)

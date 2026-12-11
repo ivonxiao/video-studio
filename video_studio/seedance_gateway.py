@@ -132,10 +132,6 @@ class SeedanceAssetLibrary:
 
     def _prepare(self, reference):
         ref=reference.source
-        if isinstance(ref,str) and ASSET_URI.fullmatch(ref):
-            if reference.character:
-                return ref
-            raise Rejected("道具、场景和构图参考需要本地图片或 HTTPS 公网地址")
         data,digest=self._reference_data(ref)
         if not reference.character:
             return ref if data is None else self._signed_image(data,digest)

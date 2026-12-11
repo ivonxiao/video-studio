@@ -1,71 +1,50 @@
 import React,{useEffect,useState} from 'react';
 import VisionSettings from './vision-settings.jsx';
-import {ModelPriceEditor} from './media-pricing.jsx';
 import MediaPresetDialog from './media-preset-dialog.jsx';
 import VideoGenerationSettings from './video-generation-settings.jsx';
-import {Alert,AutoComplete,Button,Checkbox,Form,Input,Select,Space,Spin,Tabs} from 'antd';
+import {Alert,Button,Form,Input,Popconfirm,Select,Space,Spin,Tabs,Tag} from 'antd';
 import {PlusOutlined} from '@ant-design/icons';
+import {appPath} from './app-path.js';
 
 const sections=[
   {key:'vision',label:'文本与视觉'}, {key:'image',label:'图片定稿'},
   {key:'video',label:'音画生成'}, {key:'speech',label:'原片转写（ASR）'}, {key:'storage',label:'对象存储'},
 ];
+const storageFields=['storage_base','storage_bucket','storage_region','storage_access_key_id'];
 
-export default function ModelSettings({request,embedded=false,afterSave,initialTab,family,continueMedia=false,onMediaSaved}) {
+export default function ModelSettings({request,embedded=false,afterSave,initialTab,projectVideo,continueMedia=false,onMediaSaved}) {
   const [form]=Form.useForm();
   const [settings,setSettings]=useState(null);
-  const [busy,setBusy]=useState(false);
+  const [busy,setBusy]=useState(null);
   const [notice,setNotice]=useState(null);
   const [error,setError]=useState('');
-  const provider=Form.useWatch('image_provider',{form,preserve:true});
   const requestedTab=initialTab||(!embedded && new URLSearchParams(window.location.search).get('tab'))||'vision';
   const initial={cos:'storage',generation:'video'}[requestedTab]||requestedTab;
   const [tab,setTab]=useState(sections.some(item=>item.key===initial)?initial:'vision');
   const [mediaOpened,setMediaOpened]=useState(tab!=='vision');
-  const [editingFamily,setEditingFamily]=useState(null);
-  const [makeDefault,setMakeDefault]=useState(false);
+  const [defaultFamily,setDefaultFamily]=useState(null);
   const [presets,setPresets]=useState([]);
   const [presetId,setPresetId]=useState(null);
   const [presetEditor,setPresetEditor]=useState(null);
-  const [priceRevision,setPriceRevision]=useState(0);
   const [presetNotice,setPresetNotice]=useState('');
   const [presetError,setPresetError]=useState('');
   const models=settings?.video_models||[];
-  const video=models.find(m=>m.value===(family||editingFamily||settings?.profile.video_family));
-  const connection=video?.connection;
-  const routes={minimax:{label:'MiniMax H3 V2',suffix:'/v2'},wan:{label:'百炼 Wan 3',suffix:'/api/v1'}};
-  const videoFields=Form.useWatch(values=>({
-    video_base:values.video_base,minimax_base:values.minimax_base,wan_base:values.wan_base,ark_base:values.ark_base,
-    minimax_protocol:values.minimax_protocol,wan_protocol:values.wan_protocol,
-    model:video?values[video.field]:undefined,
-  }),{form,preserve:true})||{};
-  const pricedFields=Form.useWatch(values=>({
-    ark_base:values.ark_base,openai_base:values.openai_base,speech_base:values.speech_base,
-    seedream_model:values.seedream_model,gpt_image_model:values.gpt_image_model,speech_model:values.speech_model,
-  }),{form,preserve:true})||{};
-  const protocol=connection==='video'?'ark':videoFields[connection+'_protocol']||connection;
-  const videoBase=videoFields[connection+'_base'];
-  const resolvedVideoBase=videoBase||(connection==='video'?videoFields.ark_base:'');
-  const savedVideoBase=settings?.profile[connection+'_base']||(connection==='video'?settings?.profile.ark_base:'');
-  const pricedTab=['image','video','speech'].includes(tab);
-
-  function savedModel(data){
-    return data?.cost_models?.find(model=>model.kind===tab&&
-      (tab==='speech'||model.provider===(tab==='video'?video?.value:provider)));
-  }
-
-  const imageApi=provider==='gpt-image'?'openai':'ark';
-  const imageModelField=provider==='gpt-image'?'gpt_image_model':'seedream_model';
-  const currentPriceModel=savedModel(settings);
-  const baseNormalized=value=>(value||'').trim().replace(/\/+$/,'');
-  const sameConnection=tab==='video'?baseNormalized(resolvedVideoBase)===savedVideoBase&&videoFields.model?.trim()===currentPriceModel?.model:
-    tab==='image'?settings?.profile.image_provider===provider&&baseNormalized(pricedFields[imageApi+'_base'])===settings?.profile[imageApi+'_base']&&
-      pricedFields[imageModelField]===currentPriceModel?.model:
-    baseNormalized(pricedFields.speech_base)===settings?.profile.speech_base&&pricedFields.speech_model===currentPriceModel?.model;
+  const provider=settings?.profile.image_provider;
+  const videoFamily=projectVideo?.family||settings?.profile.video_family;
+  const projectVideoTab=tab==='video'&&projectVideo;
+  const chooseProjectModel=projectVideoTab?.canChange;
+  const limitToProjectFamily=projectVideoTab&&!chooseProjectModel;
   const availablePresets=presets.filter(preset=>preset.kind===tab&&
-    (tab!=='video'||!family||preset.settings.video_family===family));
-  const selectedPreset=availablePresets.find(preset=>preset.id===presetId);
-  const priceModel=selectedPreset?.cost_model||(sameConnection?currentPriceModel:null);
+    (!limitToProjectFamily||preset.settings.video_family===videoFamily));
+  const videoChoices=chooseProjectModel?projectVideo.choices.filter(model=>
+    availablePresets.some(preset=>preset.id===model.preset_id)):[];
+  const selection=presetId??(chooseProjectModel?projectVideo.current??undefined:undefined);
+  const selectedPreset=availablePresets.find(preset=>preset.id===selection);
+  const selectedVideo=videoChoices.find(model=>model.value===selection);
+  const presetOptions=chooseProjectModel?videoChoices.map(model=>({
+    value:model.value,label:`${model.label} · ${model.limits[0]}–${model.limits[1]} 秒`,
+  })):availablePresets.map(preset=>({label:preset.name+' · '+preset.cost_model.model,value:preset.id}));
+  const appliedPresets=availablePresets.filter(preset=>settings?.applied_preset_ids?.includes(preset.id));
   useEffect(()=>{
     if(!embedded)document.title='模型配置 · Video Studio';
   },[embedded]);
@@ -73,7 +52,7 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     if(!mediaOpened)return;
     let active=true;
     request('/api/production/services').then(data=>{
-      if(active){form.setFieldsValue(data.profile);setSettings(data);}
+      if(active)applyStorageSettings(data);
     }).catch(e=>{if(active)setError(e.message);});
     request('/api/production/media-presets').then(data=>{if(active)setPresets(data);})
       .catch(e=>{if(active)setPresetError(e.message);});
@@ -90,130 +69,134 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     return ()=>clearTimeout(timer);
   },[presetNotice]);
 
-  function applySettings(saved){
+  function applyStorageSettings(saved){
     setSettings(saved);
-    if(tab==='video')setMakeDefault(false);
-    form.setFieldsValue({...saved.profile,...Object.fromEntries(Object.keys(saved.configured).map(key=>[key+'_key','']))});
+    form.setFieldsValue({...Object.fromEntries(storageFields.map(key=>[key,saved.profile[key]])),storage_key:''});
   }
 
-  async function saveConnection(){
-    const fields=form.getFieldsValue(true);
-    const changes=Object.fromEntries(Object.entries(fields).filter(([key,value])=>
-      key.endsWith('_key')?Boolean(value):value!==settings.profile[key]));
-    if(tab==='video'&&!family&&makeDefault)changes.video_family=video.value;
-    for(const service of Object.keys(settings.configured)){
-      if(changes[service+'_key'])changes[service+'_base']=fields[service+'_base'];
-    }
-    const saved=Object.keys(changes).length?await request('/api/production/services','PATCH',changes):settings;
-    applySettings(saved);
-    return saved;
-  }
-
-  async function save(){
-    setBusy(true);setNotice(null);
+  async function saveStorage(){
+    setBusy('storage');setNotice(null);
     try{
-      await saveConnection();
-      setNotice({type:'success',message:'制作模型配置已保存'});
+      const fields=form.getFieldsValue(true);
+      const changes=Object.fromEntries(storageFields.filter(key=>fields[key]!==settings.profile[key]).map(key=>[key,fields[key]]));
+      if(fields.storage_key)Object.assign(changes,{storage_key:fields.storage_key,storage_base:fields.storage_base});
+      if(Object.keys(changes).length)applyStorageSettings(await request('/api/production/services','PATCH',changes));
+      setNotice({type:'success',message:'对象存储配置已保存'});
       if(onMediaSaved)await onMediaSaved();
     }catch(e){setNotice({type:'error',message:e.message});}
-    finally{setBusy(false);}
+    finally{setBusy(null);}
+  }
+  async function saveDefaultModel(){
+    setBusy('default');setNotice(null);
+    try{
+      setSettings(await request('/api/production/services','PATCH',{video_family:defaultFamily}));
+      setDefaultFamily(null);
+      setNotice({type:'success',message:'新项目默认视频模型已保存'});
+    }catch(e){setNotice({type:'error',message:e.message});}
+    finally{setBusy(null);}
   }
   function presetSaved(result){
     setPresets(result.profiles);setPresetId(result.id);setPresetEditor(null);
-    setPriceRevision(revision=>revision+1);
+    setSettings(current=>({...current,applied_preset_ids:result.applied_preset_ids}));
     setPresetError('');setPresetNotice('模型配置已保存');
+    if(chooseProjectModel)void projectVideo.refresh();
+  }
+  async function deletePreset(){
+    setBusy('delete');setPresetError('');setPresetNotice('');
+    try{
+      const result=await request('/api/production/media-presets/'+selectedPreset.id,'DELETE');
+      setPresets(result.profiles);setPresetId(null);
+      setSettings(current=>({...current,applied_preset_ids:result.applied_preset_ids}));
+      setPresetNotice('已删除「'+selectedPreset.name+'」');
+      if(chooseProjectModel)void projectVideo.refresh();
+    }catch(e){setPresetError(e.message);}
+    finally{setBusy(null);}
   }
   async function applyPreset(){
-    setBusy(true);setPresetError('');setPresetNotice('');
+    setBusy('preset');setPresetError('');setPresetNotice('');
     try{
-      applySettings(await request('/api/production/media-presets/'+selectedPreset.id+'/activate','POST',{}));
-      if(tab==='video'&&!family)setEditingFamily(selectedPreset.settings.video_family);
+      if(chooseProjectModel){
+        await projectVideo.apply(selectedVideo);
+        setPresetNotice('已切换本版本的视频模型');
+        return;
+      }
+      setSettings(await request('/api/production/media-presets/'+selectedPreset.id+'/activate','POST',{}));
+      if(continueMedia&&onMediaSaved)await onMediaSaved();
       setPresetNotice('已应用「'+selectedPreset.name+'」');
     }catch(e){setPresetError(e.message);}
-    finally{setBusy(false);}
+    finally{setBusy(null);}
   }
   function changeTab(key){
-    setTab(key);setNotice(null);setPresetId(null);setPresetNotice('');
+    setTab(key);setNotice(null);setPresetId(null);setPresetNotice('');setPresetError('');
     if(key!=='vision')setMediaOpened(true);
   }
   const field=(key,label,hint)=> <Form.Item name={key} label={label}><Input placeholder={hint} autoComplete="off"/></Form.Item>;
-  const secret=(key,label)=> <Form.Item key={key+'_key'} name={key+'_key'} label={label}><Input.Password autoComplete="new-password"
-    placeholder={settings?.configured[key]?'已保存，留空保留':'输入此接口的密钥'}/></Form.Item>;
-  const ark=<fieldset className="provider-fields"><legend>Seedream 图片接口</legend>
-    {field('ark_base','方舟 API 地址','https://ark.cn-beijing.volces.com/api/v3')}{secret('ark','方舟 API 密钥')}
-  </fieldset>;
   const media={
-    image:<><p className="model-hint">为角色、服装、场景和道具生成定稿。两种模型的连接可分别保存，每次制作使用其中一种。</p>
-      <Form.Item name="image_provider" label="定稿模型"><Select options={[
-        {value:'seedream',label:'Seedream'},{value:'gpt-image',label:'GPT Image'}]}/></Form.Item>
-      {provider==='gpt-image'?<>{field('openai_base','图片编辑接口地址','https://api.openai.com/v1')}
-        {field('gpt_image_model','GPT Image 模型 ID','填写账户已开通的模型 ID')}{secret('openai','图片接口密钥')}</>:
-        <>{field('seedream_model','Seedream 模型或接入点 ID','填写方舟账户已开通的模型 ID 或 ep-…')}{tab==='image'&&ark}</>}</>,
-    video:video&&<>
-      {family?<p>当前项目使用 <strong>{video.label}</strong>。切换模型请前往「分集交付」。</p>:
-        <Form.Item label="视频模型" extra={video.value===settings.profile.video_family?'新项目默认使用此模型。':
-          <Checkbox checked={makeDefault} onChange={e=>{setMakeDefault(e.target.checked);setNotice(null);}}>保存时设为新项目默认模型</Checkbox>}>
-          <Select aria-label="视频模型" value={video.value} options={models.map(m=>({value:m.value,
-            label:m.label+(m.value===settings.profile.video_family?'（新项目默认）':'')}))}
-            onChange={value=>{setEditingFamily(value);setMakeDefault(false);setNotice(null);setPresetId(null);}}/></Form.Item>}
-      <Form.Item name={video.field} key={video.field} label="模型 ID" extra={'可选官方 ID 或填写中转站别名。当前分镜按每段 '+video.limits[0]+'–'+video.limits[1]+' 秒、最多 '+video.limits[2]+' 张参考图编排。'}>
-        <AutoComplete options={video.suggestions.map(value=>({value}))} placeholder="选择或输入模型 ID"/></Form.Item>
-      {routes[connection]&&<Form.Item name={connection+'_protocol'} key={connection+'_protocol'} label="接口协议">
-        <Select options={[{value:connection,label:routes[connection].label},{value:'ark',label:'方舟兼容（中转）'}]}/></Form.Item>}
-      <Form.Item name={connection+'_base'} key={connection+'_base'} label="视频接口 Base URL"
-        extra={connection==='video'?'各 Seedance 变体共用此视频连接。留空沿用已有方舟连接；使用中转站时填写其完整基地址和密钥。':'填写服务商或中转站提供的基地址，包含版本路径。'}>
-        <Input autoComplete="off" placeholder={protocol==='ark'?'https://服务商地址/api/v3':'https://服务商地址'+routes[connection]?.suffix}/></Form.Item>
-      {secret(connection,'视频接口密钥')}
-    </>,
-    speech:<><p className="model-hint">含音轨的分集优先读取内嵌文本字幕。缺少字幕时，用转写模型提取带时间戳的原文。</p>
-      {field('speech_base','转写接口地址','OpenAI 兼容基地址，或千问多模态接口完整地址')}
-      {field('speech_model','转写模型','例如 qwen-audio-3.1-asr-flash 或 whisper-1')}{secret('speech','转写密钥')}</>,
+    video:settings&&!projectVideo&&
+      <fieldset className="provider-fields"><legend>新项目默认模型</legend>
+        <Form.Item label="视频模型系列"><Select aria-label="新项目默认视频模型系列" value={defaultFamily||videoFamily} options={models}
+          disabled={!!busy} onChange={value=>{setDefaultFamily(value);setNotice(null);}}/></Form.Item>
+        <Button loading={busy==='default'} disabled={!!busy||!defaultFamily||defaultFamily===videoFamily}
+          onClick={saveDefaultModel}>保存默认模型</Button>
+      </fieldset>,
     storage:<><p className="model-hint">通过 S3 兼容接口上传媒体文件并签发限时 HTTPS 访问链接。</p>
       {field('storage_base','S3 Endpoint','https://s3.example.com')}
       {field('storage_bucket','存储桶名称','填写服务商提供的桶名')}
       {field('storage_region','区域（选填）','留空按 Endpoint 判断，默认 us-east-1')}
       {field('storage_access_key_id','Access Key ID','填写存储访问密钥 ID')}
-      {secret('storage','Secret Access Key')}</>,
+      <Form.Item name="storage_key" label="Secret Access Key"><Input.Password autoComplete="new-password"
+        placeholder={settings?.configured.storage?'已保存，留空保留':'输入此接口的密钥'}/></Form.Item>
+      <Button type="primary" loading={busy==='storage'} disabled={!!busy} onClick={saveStorage}>
+        {continueMedia?'保存并继续制作':'保存配置'}</Button></>,
   };
   return <>
-    {!embedded&&<header className="masthead"><span>Video Studio</span><a href="/#/">返回短剧项目</a></header>}
+    {!embedded&&<header className="masthead"><span>Video Studio</span><a href={appPath('/#/')}>返回短剧项目</a></header>}
     <div className={embedded?'embedded-settings':'standalone-settings'}>
       {!embedded&&<div className="heading"><h1>模型配置</h1></div>}
       <Form component={false} form={form} layout="vertical" requiredMark={false}
         onValuesChange={()=>setNotice(null)}>
         <Tabs activeKey={tab} tabBarGutter={20} onChange={changeTab}
-          items={sections.map(item=>({...item,children:item.key==='vision'?
+          items={sections.map(item=>({...item,disabled:!!busy,children:item.key==='vision'?
             <VisionSettings request={request} afterSave={afterSave}/>:<div className="media-settings">
               {error&&<Alert type="error" showIcon title={error}/>}
-              {settings?<>{tab===item.key&&pricedTab&&<>
-                <fieldset className="provider-fields"><legend>已保存的模型配置</legend>
-                  <Form.Item label="配置列表"><Select aria-label="已保存的模型配置" allowClear value={selectedPreset?.id}
-                    disabled={busy} placeholder="选择配置以查看单价或应用" options={availablePresets.map(preset=>({
-                      label:preset.name+' · '+preset.cost_model.model,value:preset.id}))}
+              {settings?<>{tab===item.key&&item.key!=='storage'&&<>
+                <fieldset className="provider-fields"><legend>{projectVideoTab?'本版本的视频模型':'已保存的模型配置'}</legend>
+                  <p className="model-hint" role="status">{projectVideoTab?<>当前使用{' '}
+                    {projectVideo.label?<Tag color="green">{projectVideo.label}</Tag>:'待配置'}</>:<>当前已应用配置{' '}
+                    {appliedPresets.length?appliedPresets.map(preset=><Tag key={preset.id} color="green">{preset.name}</Tag>):'暂无匹配'}</>}
+                  </p>
+                  <Form.Item label="配置列表"><Select aria-label={chooseProjectModel?'本版本视频模型':'已保存的模型配置'}
+                    allowClear={!chooseProjectModel} value={selection} disabled={!!busy}
+                    placeholder={chooseProjectModel?'选择本版本要使用的配置':'选择要编辑或应用的配置'} options={presetOptions}
+                    onOpenChange={open=>{if(open&&chooseProjectModel)void projectVideo.refresh();}}
                     onChange={id=>{setPresetId(id);setPresetError('');setPresetNotice('');}}/></Form.Item>
                   <Space wrap>
-                    <Button type="primary" icon={<PlusOutlined/>} disabled={busy} onClick={()=>setPresetEditor({mode:'new'})}>新增配置</Button>
-                    <Button disabled={busy||!currentPriceModel||!sameConnection} onClick={()=>setPresetEditor({mode:'capture'})}>保存当前连接</Button>
+                    <Button type="primary" icon={<PlusOutlined/>} disabled={!!busy} onClick={()=>setPresetEditor({})}>新增配置</Button>
                     {selectedPreset&&<>
-                      <Button disabled={busy} onClick={()=>setPresetEditor({mode:'edit',preset:selectedPreset})}>编辑所选配置</Button>
-                      <Button loading={busy} onClick={applyPreset}>应用所选配置</Button>
+                      <Button disabled={!!busy} onClick={()=>setPresetEditor({preset:selectedPreset})}>编辑所选配置</Button>
+                      <Popconfirm title={'删除「'+selectedPreset.name+'」？'} okText="删除" cancelText="取消"
+                        okButtonProps={{danger:true}} disabled={!!busy&&busy!=='delete'} onConfirm={deletePreset}>
+                        <Button danger loading={busy==='delete'} disabled={!!busy&&busy!=='delete'}>删除所选配置</Button>
+                      </Popconfirm>
                     </>}
+                    {chooseProjectModel?<Button loading={busy==='preset'} disabled={!!busy||!selectedVideo||selection===projectVideo.current}
+                      onClick={applyPreset}>应用到本版本</Button>:
+                      selectedPreset&&(!projectVideoTab||continueMedia)&&<Button loading={busy==='preset'} disabled={!!busy}
+                        onClick={applyPreset}>{continueMedia?'应用并继续制作':'应用所选配置'}</Button>}
                   </Space>
+                  {selectedVideo&&selectedVideo.family!==projectVideo.family&&<p className="model-hint">
+                    切换模型系列会重新编排分段、台词和提示词。手工修改按模型系列保存，切回时可继续使用。</p>}
+                  {projectVideoTab&&!chooseProjectModel&&!continueMedia&&<p className="model-hint">本版本当前阶段已锁定视频模型。</p>}
                   {presetError&&<Alert type="error" showIcon title={presetError}/>}
                   {presetNotice&&<Alert type="success" showIcon title={presetNotice}/>}
                 </fieldset>
               </>}{media[item.key]}
-              {tab===item.key&&pricedTab&&(priceModel?<ModelPriceEditor key={priceModel.key+'-'+priceRevision} request={request} model={priceModel}
-                heading={selectedPreset?'所选配置的计费单价':'计费单价'}/>:
-                <fieldset className="provider-fields"><legend>计费单价</legend><p className="model-hint">保存接口地址和模型 ID 后可设置单价。</p></fieldset>)}
-              <Button type="primary" loading={busy} onClick={save}>
-                {continueMedia?'保存并继续制作':'保存配置'}</Button>
                 {tab===item.key&&notice&&<Alert type={notice.type} showIcon title={notice.message}/>}</>:!error&&<Spin/>}
               {tab==='video'&&item.key==='video'&&<VideoGenerationSettings request={request}/>}
             </div>}))}/>
       </Form>
-      {presetEditor&&<MediaPresetDialog request={request} kind={tab} editor={presetEditor} provider={provider}
-        models={family?models.filter(model=>model.value===family):models} videoFamily={video?.value} current={currentPriceModel}
+      {presetEditor&&<MediaPresetDialog request={request} kind={tab} preset={presetEditor.preset} provider={provider}
+        models={limitToProjectFamily?models.filter(model=>model.value===videoFamily):models} videoFamily={videoFamily}
         onSaved={presetSaved} onClose={()=>setPresetEditor(null)}/>}
     </div>
   </>;

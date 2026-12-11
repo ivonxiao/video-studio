@@ -19,12 +19,30 @@ from video_studio.llm import LLMConfig
 from video_studio.media_usage import MediaPrice, input_output_cost, provider_usage
 from video_studio.projects import ProjectStore
 from video_studio.productions import Production
-from video_studio.render_services import MediaProfile
+from video_studio.render_services import MediaProfile, Rejected
 from video_studio.llm_usage import project_scope, run_scope
 from video_studio.model_errors import ModelFailure
 
 
 class ModelUsageTest(TestCase):
+    def test_video_http_failure_records_status_code_and_request_id(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            manager=Production(ProjectStore(Path(tmp)))
+            profile=MediaProfile(video_family="seedance-2.0-mini",seedance_mini_model="video-model")
+            service=manager.video_services(profile,{"ark":"hidden-test-key"})
+            response=httpx.Response(504,headers={"x-request-id":"req-video"},json={"error":{
+                "code":"upstream_timeout","message":"Gateway timed out. token=hidden-test-key"}})
+            with patch("httpx.post",return_value=response):
+                with self.assertRaisesRegex(Rejected,"HTTP 504.*upstream_timeout"):
+                    service.submit_video("分镜",[],5,"9:16")
+            costs=client.get("/api/costs").raise_for_status()
+            row=costs.json()["rows"][0]
+            self.assertEqual((row["status"],row["http_status"],row["error_code"],row["request_id"]),
+                             ("failed",504,"upstream_timeout","req-video"))
+            self.assertIn("Gateway timed out",row["failure_detail"])
+            self.assertNotIn("hidden-test-key",costs.text)
+
     def test_new_video_connection_saves_price_before_activation(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
@@ -34,9 +52,10 @@ class ModelUsageTest(TestCase):
                          seedance_20_model="current-alias",wan_model="without-key",wan_base="https://wan.example/api/v1")).raise_for_status()
             active=client.get(services).raise_for_status().json()["profile"]
             request=dict(kind="video",family="seedance-2.0-mini",name="备用视频渠道",
-                         connection=dict(model="custom-video-alias",base_url="https://video.example/v3/",
-                                         api_key="saved-channel-secret",video_protocol="ark"),
+                         connection=dict(model="custom-video-alias",base_url="https://api.ofox.ai/v1/videos/",
+                                         api_key="saved-channel-secret",video_protocol="openrouter"),
                          price=dict(mode="tokens",unit_rate=7))
+            self.assertEqual(client.put(presets,json=dict(kind="video",family="seedance-2.0-mini",name="当前连接")).status_code,422)
             rejected=client.put(presets,json={**request,"price":dict(mode="image",unit_rate=7)})
             self.assertEqual(rejected.status_code,422)
             self.assertEqual(client.get(presets).raise_for_status().json(),[])
@@ -45,6 +64,7 @@ class ModelUsageTest(TestCase):
             saved=response.json()["profiles"][0]
             self.assertEqual(client.get(services).json()["profile"],active)
             pricing=client.get("/api/costs/pricing").raise_for_status().json()
+            self.assertNotIn("current-alias",[row["model"] for row in pricing])
             priced=next(row["price"] for row in pricing if row["key"]==saved["cost_model"]["key"])
             self.assertEqual(priced["unit_rate"],7)
 
@@ -57,41 +77,58 @@ class ModelUsageTest(TestCase):
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(run_id,project,"test",run["state"],json.dumps(run)))
             path=f"/api/projects/{project}/productions"
             public=client.get(path).raise_for_status().json()[0]
-            self.assertEqual([option["label"] for option in public["video_models"]],["current-alias","备用视频渠道 · custom-video-alias"])
-            self.assertEqual(public["video_model_selection"],"seedance-2.0")
+            self.assertEqual([option["label"] for option in public["video_models"]],["备用视频渠道 · custom-video-alias"])
+            self.assertIsNone(public["video_model_selection"])
+            self.assertFalse(public["video_model_label"])
+            with manager.store.connect() as conn:
+                profile=manager.video_profile_for(conn,run)
+                self.assertFalse(profile.video_model())
+                self.assertNotIn(profile.video_service(),manager.video_keys_for(conn,run,profile))
+            first=client.put(presets,json=dict(kind="video",family="seedance-2.0",name="标准视频渠道",
+                connection=dict(model="standard-model",base_url="https://standard.example/v3",api_key="standard-key"))
+            ).raise_for_status().json()["id"]
+            client.post(f"{presets}/{first}/activate").raise_for_status()
+            self.assertEqual(client.get(path).raise_for_status().json()[0]["video_model_selection"],first)
             switched=client.post(f"{path}/{run_id}/video-model",json=dict(
                 family="seedance-2.0-mini",preset_id=saved["id"],revision=1)).raise_for_status().json()
             self.assertEqual(switched["video_model_selection"],saved["id"])
+            self.assertEqual(switched["video_model_label"],"备用视频渠道 · custom-video-alias")
             self.assertEqual(client.get(services).json()["profile"],active)
             with manager.store.connect() as conn:
                 run=manager.read(conn,run_id,project)
-                profile=manager.profile(conn).for_production(run)
+                profile=manager.video_profile_for(conn,run)
                 self.assertEqual(profile.video_model(),"custom-video-alias")
-                self.assertEqual(profile.video_url(),"https://video.example/v3")
+                self.assertEqual(profile.video_url(),"https://api.ofox.ai/v1/videos")
+                self.assertEqual(profile.video_protocol(),"openrouter")
                 self.assertEqual(manager.video_keys_for(conn,run,profile)["video"],"saved-channel-secret")
 
-            applied=client.post(f"{presets}/{saved['id']}/activate").raise_for_status().json()["profile"]
-            self.assertEqual(applied["video_family"],active["video_family"])
-            self.assertEqual(applied["seedance_mini_model"],"custom-video-alias")
-            self.assertEqual(applied["video_base"],"https://video.example/v3")
-            with manager.store.connect() as conn:
-                self.assertEqual(manager.keys(conn)["video"],request["connection"].pop("api_key"))
+            in_use=client.delete(f"{presets}/{saved['id']}")
+            self.assertEqual(in_use.status_code,409)
+            self.assertIn("制作版本",in_use.json()["detail"])
+            applied=client.post(f"{presets}/{saved['id']}/activate").raise_for_status().json()
+            self.assertEqual(applied["profile"],active)
+            self.assertEqual(set(applied["applied_preset_ids"]),{saved["id"],first})
 
             legacy=client.post(f"{path}/{run_id}/video-model",json=dict(
                 family="seedance-2.0-mini",revision=switched["board"]["revision"])).raise_for_status().json()
             self.assertEqual(legacy["video_model_selection"],saved["id"])
-            self.assertEqual([row["value"] for row in legacy["video_models"]],["seedance-2.0",saved["id"]])
-
-            for key,expected in (("saved-channel-secret",2),("other-account-secret",3)):
-                client.patch(services,json=dict(video_key=key,video_base=applied["video_base"])).raise_for_status()
-                choices=client.get(path).raise_for_status().json()[0]["video_models"]
-                self.assertEqual(len(choices),expected)
+            self.assertEqual([row["value"] for row in legacy["video_models"]],[saved["id"],first])
+            client.patch(services,json=dict(video_key="other-account-secret",video_base="https://other.example/v3")).raise_for_status()
+            with manager.store.connect() as conn:
+                first_run=dict(video_family="seedance-2.0")
+                mini_run=dict(video_family="seedance-2.0-mini")
+                for current, host, key in ((first_run,"https://standard.example/v3","standard-key"),
+                                           (mini_run,"https://api.ofox.ai/v1/videos","saved-channel-secret")):
+                    profile=manager.video_profile_for(conn,current)
+                    self.assertEqual(profile.video_url(),host)
+                    self.assertEqual(manager.video_keys_for(conn,current,profile)["video"],key)
 
             request.update(id=saved["id"],name="更新名称")
+            request["connection"].pop("api_key")
             client.put(presets,json=request).raise_for_status()
             request["connection"]["base_url"]="https://other.example/v3"
             self.assertEqual(client.put(presets,json=request).status_code,409)
-            request["connection"]["base_url"]="https://video.example/v3"
+            request["connection"]["base_url"]="https://api.ofox.ai/v1/videos"
             request.pop("price")
             request.update(clear_price=True,expected_model_key=saved["cost_model"]["key"])
             client.put(presets,json=request).raise_for_status()
@@ -102,8 +139,8 @@ class ModelUsageTest(TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
             profile=MediaProfile(video_family="seedance-2.0-mini",seedance_mini_model="seedance-test")
-            edit=profile.model_dump(exclude_unset=True)
-            client.patch("/api/production/services",json=edit).raise_for_status()
+            client.put("/api/production/media-presets",json=dict(kind="video",family=profile.video_family,name="Seedance",
+                connection=dict(model=profile.video_model(),base_url=profile.video_url(),api_key="test-key"))).raise_for_status()
             ledger=Production(ProjectStore(Path(tmp))).settings().ledger
             model=profile.cost_model("video")
             usage=dict(status="success",total_tokens=10_000,output_tokens=10_000,media_seconds=5)
@@ -126,7 +163,7 @@ class ModelUsageTest(TestCase):
             self.assertIsNone(MediaPrice(**price).cost(dict(rows[old],protocol="wan3")))
             self.assertIsNone(MediaPrice(**price).cost(dict(rows[old],total_tokens=11_000)))
 
-    def test_media_presets_restore_each_connection_and_keep_prices_when_inactive(self):
+    def test_media_presets_restore_and_delete_each_connection(self):
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
             services="/api/production/services"
@@ -145,28 +182,68 @@ class ModelUsageTest(TestCase):
                         endpoint=f"https://{kind}-{n}.example/v1"
                         model=f"model-{kind}-{n}"
                         key=f"secret-{kind}-{n}"
-                        client.patch(services,json={**options,service+"_base":endpoint,model_field:model,
-                                                    service+"_key":key}).raise_for_status()
-                        choice=next(row for row in client.get(pricing).raise_for_status().json()
-                                    if row["kind"]==kind and row["model"]==model)
                         stored=client.put(presets,json=dict(kind=kind,name=f"{kind} {n}",family=family,
-                                                          expected_model_key=choice["key"])).raise_for_status()
+                                                          connection=dict(model=model,base_url=endpoint,api_key=key,**options))).raise_for_status()
                         self.assertNotIn(key,stored.text)
-                        snapshots.append((stored.json()["id"],choice,endpoint,key))
+                        preset=stored.json()["id"]
+                        choice=next(row["cost_model"] for row in stored.json()["profiles"] if row["id"]==preset)
+                        snapshots.append((preset,choice,endpoint,key))
                     first,second=snapshots
                     priced=client.put(pricing,json=dict(model_key=first[1]["key"],price=dict(mode=mode,unit_rate=rate)))
                     self.assertEqual(priced.raise_for_status().status_code,200)
                     for preset,quote,endpoint,key in (first,second,first):
                         result=client.post(f"{presets}/{preset}/activate",json={}).raise_for_status()
                         self.assertNotIn(key,result.text)
-                        self.assertEqual(result.json()["profile"][service+"_base"],endpoint)
-                        self.assertEqual(result.json()["profile"][model_field],quote["model"])
+                        applied=client.get(services).raise_for_status().json()["applied_preset_ids"]
+                        self.assertEqual(set(applied)&{first[0],second[0]},{preset})
                         with manager.store.connect() as conn:
-                            self.assertEqual(manager.keys(conn)[service],key)
+                            if kind=="video":
+                                run=dict(video_family=family)
+                                profile=manager.video_profile_for(conn,run)
+                                keys=manager.video_keys_for(conn,run,profile)
+                            else:
+                                profile=manager.profile(conn)
+                                keys=manager.keys(conn)
+                            self.assertEqual(getattr(profile,service+"_base"),endpoint)
+                            self.assertEqual(getattr(profile,model_field),quote["model"])
+                            self.assertEqual(keys[service],key)
                     by_key={row["key"]:row for row in client.get(pricing).raise_for_status().json()}
                     self.assertAlmostEqual(by_key[first[1]["key"]]["price"]["unit_rate"],rate)
                     self.assertIsNone(by_key[second[1]["key"]]["price"])
-            self.assertEqual(len(client.get(presets).raise_for_status().json()),6)
+                    in_use=client.delete(f"{presets}/{first[0]}")
+                    self.assertEqual(in_use.status_code,409)
+                    self.assertIn("全局使用",in_use.json()["detail"])
+                    client.post(f"{presets}/{second[0]}/activate").raise_for_status()
+                    deleted=client.delete(f"{presets}/{first[0]}").raise_for_status().json()
+                    self.assertNotIn(first[0],[row["id"] for row in deleted["profiles"]])
+                    self.assertIn(second[0],deleted["applied_preset_ids"])
+                    self.assertEqual(client.delete(f"{presets}/{first[0]}").status_code,404)
+            self.assertEqual(len(client.get(presets).raise_for_status().json()),3)
+
+    def test_applied_preset_identifies_the_selected_copy_and_excludes_unapplied_edits(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            services="/api/production/services"
+            presets="/api/production/media-presets"
+            connection=dict(model="speech-alias",base_url="https://speech.example/v1",api_key="first-key")
+            request=dict(kind="speech",name="同一渠道",connection=connection)
+            first=client.put(presets,json=request).raise_for_status().json()["id"]
+            copy=client.put(presets,json={**request,"name":"同一渠道副本"}).raise_for_status().json()["id"]
+            different=client.put(presets,json={**request,"name":"另一个账号",
+                "connection":{**connection,"api_key":"second-key"}}).raise_for_status().json()["id"]
+
+            client.patch(services,json=dict(speech_model=connection["model"],speech_base=connection["base_url"],
+                                            speech_key="second-key")).raise_for_status()
+            self.assertEqual(client.get(services).raise_for_status().json()["applied_preset_ids"],[different])
+            client.post(f"{presets}/{copy}/activate").raise_for_status()
+            self.assertEqual(client.get(services).raise_for_status().json()["applied_preset_ids"],[copy])
+
+            changed=client.put(presets,json={**request,"id":copy,
+                "connection":{**connection,"model":"edited-alias","api_key":None}}).raise_for_status().json()
+            self.assertEqual(changed["applied_preset_ids"],[])
+            self.assertEqual(client.get(services).raise_for_status().json()["profile"]["speech_model"],connection["model"])
+            applied=client.post(f"{presets}/{first}/activate").raise_for_status().json()
+            self.assertEqual(applied["applied_preset_ids"],[first])
 
     def test_cost_report_fills_missing_prices_with_matching_configuration_only(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
@@ -220,6 +297,10 @@ class ModelUsageTest(TestCase):
             profile=MediaProfile(seedream_model="image-count",gpt_image_model="image-token",seedance_20_model="video-token",
                                  wan_model="video-time",wan_base="https://wan.example/api/v1",speech_model="speech-time")
             client.patch("/api/production/services",json=profile.model_dump(exclude_unset=True)).raise_for_status()
+            for family in ("seedance-2.0","wan3"):
+                video=profile.model_copy(update=dict(video_family=family))
+                client.put("/api/production/media-presets",json=dict(kind="video",family=family,name=family,
+                    connection=dict(model=video.video_model(),base_url=video.video_url(),api_key="test-key"))).raise_for_status()
             models={row["model"]:row for row in client.get("/api/costs/pricing").raise_for_status().json()}
 
             def price(model, mode, **rates):

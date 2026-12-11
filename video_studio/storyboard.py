@@ -21,7 +21,7 @@ CHARACTER_TURNAROUND = "character_turnaround"
 LOCALIZED_LOCATION = "localized_location"
 LOCALIZED_PROP = "localized_prop"
 ASSET_VERSION_FIELDS = (
-    "design_format","casting_mode","casting_profile","localized_design","provider_asset","currency_conversions","redraw_note",
+    "design_format","casting_mode","casting_profile","localized_design","currency_conversions","redraw_note",
     "refs","reference_versions","photo_people","photo_composition","photo_evidence",
 )
 WHITE_BACKGROUND = (
@@ -188,6 +188,7 @@ def activate_asset_version(run, item, version_id, folder):
     for field in (*ASSET_VERSION_FIELDS,"reference_changed","image_task","redraw_status","redraw_error","redraw_failure"):
         item.pop(field,None)
     item.update(deepcopy(version),status="approved")
+    item.pop("provider_asset",None)
     item.setdefault("refs",[])
     remember_current_version(item)
     invalidate_image_dependents(run,item)
@@ -677,7 +678,7 @@ def public(board):
         return None
     images={}
     for key,item in board["images"].items():
-        image={name:value for name,value in item.items() if name not in {"image_task","submitting","asset_versions"}}
+        image={name:value for name,value in item.items() if name not in {"image_task","submitting","asset_versions","provider_asset"}}
         image["is_photo"]=photo_props.is_photo(item)
         if item.get("kind")!="shot":
             image["alternative_versions"]=[dict(version=entry["version"],error=version_dependency_error(item,entry,board["images"]))

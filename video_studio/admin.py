@@ -23,7 +23,10 @@ from .store import Conflict, NotFound, Store
 
 def create_app():
     app = FastAPI(title="Video Studio", docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    allowed_hosts = ["localhost", "127.0.0.1"]
+    if public_host := os.getenv("STUDIO_PUBLIC_HOST"):
+        allowed_hosts.append(public_host)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     root = Path(__file__).resolve().parent.parent
     web = root / "web" / "dist"
     data_path = Path(os.environ.get("STUDIO_DATA_DIR", root / ".studio-data"))

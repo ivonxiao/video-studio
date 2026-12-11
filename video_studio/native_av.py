@@ -589,9 +589,7 @@ def video_reference_plan(run,ep,folder,job,i,*,preview=False,gateway=False,tiles
         item=images[key]
         if video_reference_note(item):
             continue
-        use_binding=run["video_family"].startswith("seedance-") and (not gateway or item["kind"]=="characters")
-        hosted=item.get("provider_asset") if use_binding else None
-        ref=hosted or storyboard.image_file(folder.parent,item)
+        ref=storyboard.image_file(folder.parent,item)
         marker=(ref,item["kind"]=="characters" if gateway else None)
         if marker in seen:
             slot=seen[marker]
@@ -599,7 +597,7 @@ def video_reference_plan(run,ep,folder,job,i,*,preview=False,gateway=False,tiles
             names[slot]+="、"+video_asset_name(item)
             continue
         seen[marker]=len(refs)
-        if not preview and not hosted and is_photo(item):
+        if not preview and is_photo(item):
             ref=print_reference(ref)
         refs.append(ref)
         associations.append([key])
@@ -627,22 +625,17 @@ def video_reference_plan(run,ep,folder,job,i,*,preview=False,gateway=False,tiles
         return any(images[key]["kind"]=="characters" for key in ids)
 
     if len(refs)>limit:
-        hosted=[(r,n,ids) for r,n,ids in zip(refs,names,associations) if isinstance(r,str)]
-        local=[(r,n,ids) for r,n,ids in zip(refs,names,associations) if not isinstance(r,str)]
-        slots=limit-len(hosted)
-        if (slots<1 and local) or slots<0:raise ServiceFailure("已登记参考资产超过模型上限，请选择支持更多参考图的模型。")
-        packed=list(hosted)
-        groups=[local]
+        entries=list(zip(refs,names,associations))
+        groups=[entries]
         if gateway:
-            groups=[[entry for entry in local if character(entry[2])==role] for role in (True,False)]
+            groups=[[entry for entry in entries if character(entry[2])==role] for role in (True,False)]
         groups=[group for group in groups if group]
-        if len(groups)>slots:
-            raise ServiceFailure("本段角色与场景参考图超出可分配的图片位置，请减少参考图")
-        for index,entries in enumerate(groups):
+        packed=[]
+        for index,group_entries in enumerate(groups):
             available=limit-len(packed)-(len(groups)-index-1)
-            size=math.ceil(len(entries)/available)
-            for j in range(0,len(entries),size):
-                group=entries[j:j+size]
+            size=math.ceil(len(group_entries)/available)
+            for j in range(0,len(group_entries),size):
+                group=group_entries[j:j+size]
                 target=folder/f"job-{i}-refs-{len(packed)}.jpg"
                 sheet=target if preview else storyboard.ref_sheet([r for r,_,_ in group],target)
                 packed.append((sheet,"从左到右、从上到下："+"，".join(n for _,n,_ in group),

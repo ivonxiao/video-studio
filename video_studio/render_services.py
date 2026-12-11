@@ -12,7 +12,7 @@ import httpx
 from pydantic import AliasChoices, Field, SecretStr, StringConstraints, field_validator, model_validator
 from .domain import StrictModel
 from .media_usage import MediaKind, provider_usage, track
-from .video_models import MODELS, VIDEO_LIMITS, VideoFamily
+from .video_models import MODELS, VIDEO_LIMITS, VideoFamily, VideoProtocol
 
 
 class ServiceFailure(Exception):
@@ -29,6 +29,12 @@ class ImageRejected(Rejected):
         super().__init__(f"{diagnostic['provider']} 生图请求被拒绝（HTTP {diagnostic['http_status']}）")
 
 
+class VideoRejected(Rejected):
+    def __init__(self,message,diagnostic):
+        self.diagnostic=diagnostic
+        super().__init__(message)
+
+
 MEDIA_SERVICES = ("ark","openai","speech","video","minimax","wan","storage")
 COS_HOST = re.compile(r"(?P<bucket>[a-z0-9-]+-[0-9]+)\.cos\.(?P<region>[a-z0-9-]+)\.myqcloud\.com")
 ASSET_URI = re.compile(r"asset://[A-Za-z0-9_-]{1,180}")
@@ -36,6 +42,14 @@ QWEN_ASR_PATH = "/services/aigc/multimodal-generation/generation"
 DEFAULT_VIDEO_CONCURRENCY = 5
 MAX_VIDEO_CONCURRENCY = 32
 VideoConcurrency = Annotated[int,Field(ge=1,le=MAX_VIDEO_CONCURRENCY)]
+
+
+def openrouter_video_endpoint(base):
+    url=urlsplit(base)
+    path=url.path.rstrip("/")
+    if not path.endswith("/videos"):
+        path=(path or "/v1")+"/videos"
+    return url._replace(path=path).geturl()
 
 
 class VideoGenerationSettings(StrictModel):
@@ -68,8 +82,9 @@ class MediaProfile(StrictModel):
     storage_region: Annotated[str,StringConstraints(strip_whitespace=True,pattern=r"^[a-zA-Z0-9-]{0,64}$")] = ""
     storage_addressing_style: Literal["auto","virtual","path"] = "auto"
     storage_access_key_id: str = Field(default="",max_length=128)
-    minimax_protocol: Literal["minimax","ark"] = "minimax"
-    wan_protocol: Literal["wan","ark"] = "wan"
+    seedance_protocol: Literal["ark","openrouter"] | None = None
+    minimax_protocol: Literal["minimax","ark","openrouter"] = "minimax"
+    wan_protocol: Literal["wan","ark","openrouter"] = "wan"
     seedance_fast_model: str = Field(default="",max_length=160)
     seedance_mini_model: str = Field(default="",max_length=160)
     seedance_flash_model: str = Field(default="",max_length=160)
@@ -144,12 +159,15 @@ class MediaProfile(StrictModel):
     def legacy_concurrency_limit(self):
         return self.video_concurrency_limits.get(self.concurrency_key(),DEFAULT_VIDEO_CONCURRENCY)
 
-    def video_protocol(self):
-        if self.video_service() in {"ark","video"}:return "ark"
-        return getattr(self,self.video_service()+"_protocol")
+    def video_protocol(self) -> VideoProtocol:
+        if self.video_service()=="ark":return "ark"
+        protocol=getattr(self,MODELS[self.video_family].protocol_field)
+        if protocol:return protocol
+        # Earlier Seedance profiles stored only the address and model.
+        return "openrouter" if urlsplit(self.video_url()).path.rstrip("/").endswith("/v1/videos") else "ark"
 
     def uses_seedance_asset_library(self):
-        if not self.video_family.startswith("seedance-"):
+        if not self.video_model() or not self.video_family.startswith("seedance-") or self.video_protocol()!="ark":
             return False
         host=(urlsplit(self.video_url()).hostname or "").rstrip(".")
         return host=="fzyinghe.com" or host.endswith(".fzyinghe.com")
@@ -167,7 +185,10 @@ class MediaProfile(StrictModel):
     def for_production(self,run):
         family=run["video_family"]
         selection=run.get("video_configuration") or {}
-        profile=self.model_copy(update={**selection.get("settings",{}),"video_family":family})
+        fields={**selection.get("settings",{}),"video_family":family}
+        if selection and MODELS[family].connection=="video":
+            fields.setdefault("seedance_protocol",None)
+        profile=self.model_copy(update=fields)
         options=profile.resolution_options()
         saved=run.get("video_resolutions",{}).get(family)
         profile.generation_resolution=saved if saved in options else options[0]
@@ -175,9 +196,9 @@ class MediaProfile(StrictModel):
 
     def video_snapshot(self):
         service=self.video_service()
-        fields=["video_family",MODELS[self.video_family].field,service+"_base"]
-        if service in {"wan","minimax"}:fields.append(service+"_protocol")
-        if service=="ark":fields.append("video_base")
+        model=MODELS[self.video_family]
+        fields=["video_family",model.field,service+"_base"]
+        fields.append("video_base" if service=="ark" else model.protocol_field)
         return dict(self.model_dump(include=set(fields)),generation_resolution=self.generation_resolution or self.resolution_options()[0])
 
     def for_video_task(self,snapshot):
@@ -185,6 +206,7 @@ class MediaProfile(StrictModel):
         # Old submissions used the shared Ark credentials and endpoint.
         pinned=dict(snapshot)
         if "ark_base" in pinned:pinned.setdefault("video_base","")
+        if "video_base" in pinned:pinned.setdefault("seedance_protocol",None)
         saved=self.model_copy(update=pinned)
         if "generation_resolution" not in pinned:
             saved.generation_resolution="768p" if saved.video_protocol()=="minimax" else "720p"
@@ -449,16 +471,18 @@ class MediaServices:
         key=self.keys.get(self.profile.video_service())
         def clean(value):
             return safe_text(str(value) if isinstance(value,int) else value,key)
-        code=clean(error.get("code")) or clean(error.get("type")) or clean(error.get("status_code"))
+        code=clean(error.get("code")) or clean(error.get("type")) or clean(error.get("status_code")) or clean(body.get("code"))
         message=clean(error.get("message")) or clean(error.get("detail")) or clean(error.get("status_msg"))
         if not message and plain:message=clean(res.text)
+        message=message or "接口未提供错误说明"
         param=clean(error.get("param"))
         request_id=clean(body.get("request_id")) or clean(error.get("request_id")) or next(
             (clean(res.headers[h]) for h in ("x-request-id","x-tt-logid","request-id") if res.headers.get(h)),"")
         parts=[f"{clean(self.profile.video_model())} {operation}请求被拒绝（HTTP {res.status_code}）",
-               code,message or "接口未提供错误说明",f"参数 {param}" if param else "",
+               code,message,f"参数 {param}" if param else "",
                f"请求 ID {request_id}" if request_id else ""]
-        return Rejected(" · ".join(filter(None,parts)))
+        return VideoRejected(" · ".join(filter(None,parts)),dict(
+            http_status=res.status_code,error_code=code or None,request_id=request_id or None,failure_detail=message))
 
     def submit_video(self,prompt,references,duration,ratio):
         p=self.profile
@@ -475,7 +499,13 @@ class MediaServices:
         ):
             raise Rejected("此中转站的参考图须使用 asset:// 素材或 HTTPS 公网地址")
         urls=[ref if isinstance(ref,str) else uri(ref) for ref in references]
-        if protocol=="wan":
+        if protocol=="openrouter":
+            endpoint=openrouter_video_endpoint(base)
+            payload={"model":p.video_model(),"prompt":prompt,"generate_audio":True,"duration":duration,
+                     "resolution":resolution.lower(),"aspect_ratio":ratio}
+            if urls:
+                payload["input_references"]=[{"type":"image_url","image_url":{"url":url}} for url in urls]
+        elif protocol=="wan":
             endpoint=base+"/services/aigc/video-generation/video-synthesis"
             headers["X-DashScope-Async"]="enable"
             payload={"model":p.video_model(),"input":{"prompt":prompt,"media":[{"type":"reference_image","url":u} for u in urls]},
@@ -491,9 +521,15 @@ class MediaServices:
                 endpoint=base+"/contents/generations/tasks"
                 payload.update(resolution=resolution.lower(),watermark=False)
         with track(self.ledger,p.cost_model("video"),seconds=duration,variant=resolution) as call:
-            res=httpx.post(endpoint,headers=headers,json=payload,timeout=120)
-            if 400<=res.status_code<500 and res.status_code!=408:
-                raise self.video_rejection(res)
+            res=httpx.post(endpoint,headers=headers,json=payload,timeout=180)
+            if call is not None:
+                call["http_status"]=res.status_code
+            if res.is_error:
+                error=self.video_rejection(res)
+                if call is not None:
+                    call.update(error.diagnostic)
+                    call["finish_reason"]=error.diagnostic["error_code"] or f"HTTP {res.status_code}"
+                raise error
             body=self.response(res,p.video_family)
             task=body["output"]["task_id"] if protocol=="wan" else body["task_id" if protocol=="minimax" else "id"]
             if call is not None:
@@ -508,8 +544,12 @@ class MediaServices:
         call=self.ledger.video_call(p.cost_model("video")["key"],task) if self.ledger else None
         if call and call["status"] in {"success","failed"}:
             call=None
-        path={"ark":"/contents/generations/tasks/","wan":"/tasks/","minimax":"/query/video_generation/"}[protocol]
-        url=p.video_url()+path+quote(str(task),safe="")
+        base=p.video_url()
+        if protocol=="openrouter":
+            path=openrouter_video_endpoint(base)+"/"
+        else:
+            path=base+{"ark":"/contents/generations/tasks/","wan":"/tasks/","minimax":"/query/video_generation/"}[protocol]
+        url=path+quote(str(task),safe="")
         deadline=time.monotonic()+10800
         with httpx.Client(timeout=45) as client:
             while time.monotonic()<deadline:
@@ -519,9 +559,17 @@ class MediaServices:
                     time.sleep(8)
                     continue
                 if res.is_error:
+                    if call:
+                        error=self.video_rejection(res,operation="查询视频任务")
+                        self.ledger.finish_media(call["id"],error.diagnostic)
                     raise ServiceFailure(f"查询视频任务返回 HTTP {res.status_code}，继续时将复用任务编号")
                 body=res.json()
-                if protocol=="wan":
+                if protocol=="openrouter":
+                    result=body
+                    status=body["status"].lower()
+                    video=next((item for field in ("mirror_urls","unsigned_urls")
+                                for item in (body.get(field) or []) if https_reference(item)),None)
+                elif protocol=="wan":
                     result=body["output"]
                     status=result["task_status"].lower()
                     video=result.get("video_url")
@@ -529,7 +577,7 @@ class MediaServices:
                     result=body.get("task",body) if protocol=="minimax" else body
                     status=result["status"].lower()
                     video=(result.get("content") or {}).get("url" if protocol=="minimax" else "video_url")
-                if status=="succeeded":
+                if status==("completed" if protocol=="openrouter" else "succeeded"):
                     if call:
                         values=provider_usage(body,seconds=call["requested_seconds"],quantity=1)
                         if protocol=="ark" and values["total_tokens"] is None and values["input_tokens"] is None:
@@ -537,14 +585,23 @@ class MediaServices:
                         usage=body.get("usage")
                         if isinstance(usage,dict) and isinstance(usage.get("served_model"),str):
                             values["served_model"]=usage["served_model"]
-                        self.ledger.finish_media(call["id"],dict(values,status="success"))
+                        self.ledger.finish_media(call["id"],dict(values,status="success",http_status=res.status_code,
+                                                                 error_code=None,failure_detail=None))
                     if not video:raise ServiceFailure("视频任务已完成，但接口未返回产物地址")
                     return video
                 if status in {"failed","cancelled","canceled","expired","unknown"}:
-                    code=(result.get("error") or {}).get("code") or result.get("code") or status
+                    from .model_errors import safe_text
+
+                    reported=result.get("error")
+                    error=reported if isinstance(reported,dict) else {}
+                    key=self.keys.get(p.video_service())
+                    error_code=safe_text(str(error.get("code") or result.get("code") or ""),key)
+                    code=error_code or status
+                    detail=safe_text(error.get("message") if error else reported,key) if protocol=="openrouter" else None
                     if call:
-                        self.ledger.finish_media(call["id"],dict(status="failed",finish_reason=str(code)[:160]))
-                    raise Rejected(f"视频模型任务失败（{code}），请核对参考素材及模型权限")
+                        self.ledger.finish_media(call["id"],dict(status="failed",finish_reason=code[:160],
+                            http_status=res.status_code,error_code=error_code or None,failure_detail=detail or None))
+                    raise Rejected(f"视频模型任务失败（{code}）"+(f" · {detail}" if detail else "，请核对参考素材及模型权限"))
                 time.sleep(8)
         raise ServiceFailure("视频模型仍在处理，稍后可继续查询原任务")
 
@@ -555,13 +612,20 @@ class MediaServices:
         if call and call["status"]=="success" and call["duration_source"]=="request" and seconds>0:
             self.ledger.finish_media(call["id"],dict(status="success",media_seconds=seconds,duration_source="output"))
 
-    @staticmethod
-    def download(url,path):
+    def download(self,url,path):
         if not url.startswith("https://"):
             raise ServiceFailure("供应商未返回 HTTPS 下载地址")
+        headers=None
+        p=self.profile
+        if p.video_protocol()=="openrouter":
+            endpoint=urlsplit(openrouter_video_endpoint(p.video_url()))
+            target=urlsplit(url)
+            if (target.scheme,target.netloc.lower())==(endpoint.scheme,endpoint.netloc.lower()) and (
+                    target.path.startswith(endpoint.path+"/") and target.path.endswith("/content")):
+                headers=self.headers(p.video_service())
         tmp=path.with_suffix(".download")
         try:
-            with httpx.stream("GET",url,follow_redirects=True,timeout=180) as res:
+            with httpx.stream("GET",url,headers=headers,follow_redirects=True,timeout=180) as res:
                 if res.is_error:raise ServiceFailure(f"下载产物返回 HTTP {res.status_code}")
                 with tmp.open("wb") as output:
                     for block in res.iter_bytes():output.write(block)

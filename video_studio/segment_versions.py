@@ -199,7 +199,8 @@ def mount(router,path,manager,store):
             if not job.get("task") or job.get("done"):
                 error=native_av.reference_approval_error(run["board"]["images"],native_av.job_assets(run,ep,job))
                 storyboard.require(not error,error)
-            profile=manager.profile(conn).for_production(run)
+            manager.pin_video_preset(conn,run)
+            profile=manager.video_profile_for(conn,run)
             storyboard.require(manager.video_keys_for(conn,run,profile).get(profile.video_service()) and profile.video_url() and profile.video_model(),"请先在制作模型中配置视频接口")
             req=dict(episode=str(episode_id),start=start,id=str(uuid4()))
             req["profile"]=profile.video_snapshot()

@@ -4,6 +4,7 @@ import {ConfigProvider} from 'antd';
 import ModelSettings from './model-settings.jsx';
 import zhCN from 'antd/locale/zh_CN';
 import Workbench from './workbench.jsx';
+import {appPath} from './app-path.js';
 import './style.css';
 
 const theme = {
@@ -18,7 +19,7 @@ const theme = {
 };
 
 async function api(path, method, body) {
-  const response = await fetch(path, {
+  const response = await fetch(appPath(path), {
     method,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
@@ -32,7 +33,7 @@ async function api(path, method, body) {
   return result;
 }
 
-const settingsPage = window.location.pathname === '/settings/models';
+const settingsPage = window.location.pathname === appPath('/settings/models');
 createRoot(document.getElementById('root')).render(
   <ConfigProvider theme={theme} locale={zhCN} button={{ autoInsertSpace:false }}>
     {settingsPage ? <ModelSettings request={api}/> : <Workbench request={api}/>}

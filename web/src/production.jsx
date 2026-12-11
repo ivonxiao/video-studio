@@ -11,6 +11,7 @@ import {ImageFailureDetails} from './image-failure.jsx';
 import EpisodeTimeline from './episode-timeline.jsx';
 import {useRecentResult} from './result-notice.js';
 import {photoApprovalStep} from './asset-guidance.js';
+import {appPath} from './app-path.js';
 
 const stages = {
   queued: '待分析', preparing: '正在分析素材', prepared: '分镜已就绪',
@@ -290,7 +291,7 @@ function SegmentPromptEditor({draft,onChange,images,shots,request,promptUrl,save
   </div>;
 }
 
-function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,episodeId,openEpisode,navigate,stopAction,openAsset}){
+function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpisode,navigate,stopAction,openAsset}){
   const [chosenEpisode,setChosenEpisode]=useState(null);
   const [selected,setSelected]=useState(null);
   const [confirm,setConfirm]=useState(null);
@@ -354,15 +355,7 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,epi
   const runningCount=generationJobs.filter(job=>job.video_status==='running').length;
   const waitingCount=generationJobs.filter(job=>job.video_status==='waiting').length;
   const assemblingVideo=run.video_generation_active&&!run.segment_mode&&!runningCount&&!waitingCount&&!run.video_preparing_references;
-  const editable=review||(['needs_model','needs_services','failed','design'].includes(run.state)&&!run.board?.released);
   const promptUrl=job&&path+'/'+run.id+'/episodes/'+episode.id+'/jobs/'+job.start+'/prompt';
-  const videoModels=run.video_models||[];
-  async function switchModel(value){
-    const model=videoModels.find(option=>option.value===value);
-    if(model&&await act(path+'/'+run.id+'/video-model',{
-      family:model.family,preset_id:model.preset_id,revision:run.board.revision,
-    }))notice.success({content:'已切换视频模型',duration:10});
-  }
   function openAssetIssue(error){
     openAsset(assetForApprovalError(run,error)?.id);
   }
@@ -412,21 +405,16 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,epi
       notice.success({content:'提示词已保存，已重新核对本段对白',duration:10});
     }
   }
-  const modelControls=<Space wrap><Select aria-label="本版本视频模型" disabled={busy||!editable}
-      value={run.video_model_selection??undefined} placeholder="选择已配置的视频模型" popupMatchSelectWidth={false}
-      options={videoModels.map(m=>({value:m.value,label:m.label+' · '+m.limits[0]+'–'+m.limits[1]+' 秒'}))}
-      notFoundContent={<Button size="small" type="link" onClick={openVideoSettings}>配置视频模型</Button>}
-      onOpenChange={open=>{if(open)void refreshModels();}} onChange={switchModel}/>
+  const modelControls=<Space wrap><span>视频模型 <strong>{run.video_model_label||'待配置'}</strong></span>
+      <Button size="small" icon={<SettingOutlined/>} onClick={openVideoSettings}>制作模型</Button>
       <label>生成分辨率　<Select aria-label="生成分辨率" value={run.generation_resolution}
         disabled={busy||!!run.segment_request||!['design','needs_model','needs_services','storyboard_review','review','final_review','completed'].includes(run.state)}
         options={(run.resolution_options||[]).map(value=>({value,label:value.toUpperCase()}))}
         onChange={resolution=>act(path+'/'+run.id+'/video-resolution',{resolution,revision:run.board.revision})}/></label></Space>;
-  const modelNote=review&&<p>切换模型系列会重新编排分段、台词和提示词。手工修改按模型系列和分段保存，切回时可继续使用。</p>;
   return <section id="shot-plan" className="studio-card stage-card">
     {noticeContext}
     <div className="pane-title"><h2>{episodeId?'第 '+episode.position+' 集':'分镜与提示词'}</h2>
       {episodeId?<Button type="link" className="episode-back" onClick={()=>navigate('delivery')}>返回分集交付</Button>:modelControls}</div>
-    {!episodeId&&modelNote}
     {run.character_names_pending&&<Alert showIcon type={active(run)?'info':'warning'}
       title={active(run)?'正在统一本地化人名和台词':'人名本地化待继续'} description={run.note}
       action={active(run)?stopAction:<Button size="small" loading={busy}
@@ -490,7 +478,7 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,epi
       </>
       {episodeId&&<EpisodeTimeline key={episode.id} episode={episode} run={run} path={path} request={request} openSegment={setSelected}/>}
       {episodeId&&<details className="episode-model-settings"><summary>视频模型与分辨率</summary>
-        {modelControls}{modelNote}</details>}
+        {modelControls}</details>}
       {!run.dialogue_ready&&<p>当前为预估分段，台词准备好后会按对白边界更新。</p>}
       <div id="shot-plan-segments"><Table key={episode.id} size="small" rowKey="start" dataSource={jobs} scroll={{x:560}} pagination={{pageSize:6,hideOnSinglePage:true}}
         columns={[{title:'分段',render:(_,j)=>jobs.indexOf(j)+1},{title:'原片镜头',render:(_,j)=>j.shots.map(i=>i+1).join('、')},
@@ -498,7 +486,7 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,epi
         {title:'生成时长',render:(_,j)=>j.duration+' 秒'},{title:'视频',render:(_,j)=>videoStatus[j.video_status]||
           (j.versions?.items?.length?j.versions.items.length+' 个版本':'待生成')},{title:'内容',render:(_,j)=><Button type="link" onClick={()=>setSelected(jobs.indexOf(j))}>
           {j.prompt?'分段视频与提示词':'查看分段'}</Button>}]}/></div>
-      {chooseScope&&<Button onClick={openVideoSettings}>配置视频模型</Button>}
+      {episodeId&&chooseScope&&<Button onClick={openVideoSettings}>制作模型</Button>}
       <Modal open={nameRevision!==null} title="本地化全剧角色人名" okText="开始本地化"
         cancelText="取消" confirmLoading={busy} onCancel={()=>setNameRevision(null)}
         onOk={async()=>{
@@ -649,7 +637,7 @@ function Episodes({ run, path, openEpisode }) {
 }
 
 export default function Production({ project, request, uploading, dirty, beginRef, view, episodeRoute, navigate, openModel }) {
-  const path = '/api/projects/' + project.id + '/productions';
+  const path = appPath('/api/projects/' + project.id + '/productions');
   const [runs, setRuns] = useState(null);
   const [selected, setSelected] = useState(null);
   const [requestedAsset,setRequestedAsset] = useState(null);
@@ -721,6 +709,13 @@ export default function Production({ project, request, uploading, dirty, beginRe
       return false;
     }
     finally { setBusy(false); }
+  }
+  async function applyVideoModel(model){
+    let failure;
+    const saved=await act(path+'/'+run.id+'/video-model',{
+      family:model.family,preset_id:model.preset_id,revision:run.board.revision,
+    },error=>{failure=error;});
+    if(!saved)throw failure;
   }
   useEffect(() => {
     beginRef.current = async (limit,auto_character_review,asset_merge_request_limit) => {
@@ -880,7 +875,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     {view==='delivery'&&run&&(!episodeRoute||run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
       <ShotPlan key={run.id+(episodeRoute?.episode||'')} run={run} path={path} act={act} busy={busy} request={request}
         episodeId={episodeRoute?.episode} openEpisode={openEpisode} navigate={key=>{setSelected(run.id);navigate(key);}} stopAction={stopAction}
-        openVideoSettings={tab=>setSettings(tab==='storage'?'storage':'video')} refreshModels={load} openAsset={id=>{
+        openVideoSettings={tab=>{setSettings(tab==='storage'?'storage':'video');void load();}} openAsset={id=>{
           setRequestedAsset(id);setSelected(run.id);navigate('assets');
         }}/>}
     {episodeRoute&&runs&&(!run||!run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
@@ -930,9 +925,15 @@ export default function Production({ project, request, uploading, dirty, beginRe
       <label className="brief-label">制作要求（选填）<Input.TextArea maxLength={500} value={brief} onChange={e=>setBrief(e.target.value)} placeholder="例如，保留推动剧情的信物和制服差异"/></label>
     </Modal>
     <Drawer open={!!source} onClose={()=>setSource(null)} title={source&&'原片 · 第 '+source.position+' 集'} size="large">
-      {source&&<video controls autoPlay className="studio-player" src={'/api/projects/'+project.id+'/videos/'+source.id+'/file'}/>}</Drawer>
+      {source&&<video controls autoPlay className="studio-player" src={appPath('/api/projects/'+project.id+'/videos/'+source.id+'/file')}/>}</Drawer>
     {settings && <Modal open title="制作模型" width={660} onCancel={()=>{setSettings(false);void load();}} footer={null}>
-      <ModelSettings embedded request={request} initialTab={typeof settings==='string'?settings:missing[0]||'image'} family={run?.video_family}
+      <ModelSettings embedded request={request} initialTab={typeof settings==='string'?settings:missing[0]||'image'}
+        projectVideo={run?.pipeline==='native_av'?{
+          family:run.video_family,label:run.video_model_label,current:run.video_model_selection,choices:run.video_models||[],
+          canChange:!run.segment_mode&&(run.state==='storyboard_review'&&!run.video_confirmed||
+            ['needs_model','needs_services','failed','design'].includes(run.state)&&!run.board?.released),
+          apply:applyVideoModel,refresh:load,
+        }:undefined}
         continueMedia={missing.length>0} onMediaSaved={async()=>{
           if(missing.length && !await resume())throw new Error('配置已保存，可回到任务继续制作。');
           if(!missing.length)await load();

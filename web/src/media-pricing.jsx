@@ -1,5 +1,5 @@
-import React,{useEffect,useState} from 'react';
-import {Alert,Button,Form,Input,InputNumber,Select,Spin} from 'antd';
+import React from 'react';
+import {Alert,Button,Form,Input,InputNumber,Select} from 'antd';
 
 const units={image:'按张数',second:'按时长',tokens:'按总 tokens',
   io_tokens:'按输入与输出 tokens',image_tokens:'按文本与图像 tokens'};
@@ -46,60 +46,4 @@ export function MediaPriceDraft({model,optional,canClear,clearPending,onClear,sa
     <MediaPriceFields model={model} optional={optional}/>
     {canClear&&<Button type="link" onClick={()=>onClear(true)}>清空单价</Button>}
   </>;
-}
-
-export function ModelPriceEditor({request,model,heading='计费单价'}){
-  const [form]=Form.useForm();
-  const [price,setPrice]=useState(undefined);
-  const [busy,setBusy]=useState(false);
-  const [error,setError]=useState('');
-  const [notice,setNotice]=useState('');
-  const [reload,setReload]=useState(0);
-  const [clearPending,setClearPending]=useState(false);
-
-  function setValues(value){
-    setPrice(value??null);
-    setClearPending(false);
-    form.resetFields();
-    form.setFieldsValue(value||{currency:'CNY',mode:model.default_mode});
-  }
-
-  useEffect(()=>{
-    let active=true;
-    setError('');
-    request('/api/costs/pricing').then(rows=>{
-      if(active)setValues(rows.find(row=>row.key===model.key)?.price);
-    }).catch(e=>{if(active)setError(e.message);});
-    return ()=>{active=false;};
-  },[request,model.key,reload]);
-
-  useEffect(()=>{
-    if(!notice)return;
-    const timer=setTimeout(()=>setNotice(''),10000);
-    return ()=>clearTimeout(timer);
-  },[notice]);
-
-  async function save(values){
-    setBusy(true);setError('');setNotice('');
-    try{
-      const next=await request('/api/costs/pricing','PUT',{model_key:model.key,price:serializePrice(values)});
-      setValues(next.find(row=>row.key===model.key)?.price);
-      setNotice(values?'计费单价已保存':'计费单价已清空');
-    }catch(e){setError(e.message);}
-    finally{setBusy(false);}
-  }
-
-  return <fieldset className="provider-fields"><legend>{heading}</legend>
-    {error&&<Alert type="error" showIcon title={error} action={price===undefined&&<Button onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
-    {price===undefined&&!error&&<Spin/>}
-    <Form component={false} form={form} layout="vertical" requiredMark={false} disabled={busy} onFinish={save}>
-      {price!==undefined&&<>
-        <MediaPriceDraft model={model} canClear={!!price} clearPending={clearPending} onClear={pending=>{
-          setClearPending(pending);setNotice('');setError('');
-        }}/>
-        <Button loading={busy} onClick={()=>clearPending?save(null):form.submit()}>保存单价</Button>
-      </>}
-    </Form>
-    {notice&&<Alert type="success" showIcon title={notice}/>}
-  </fieldset>;
 }

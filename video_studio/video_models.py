@@ -4,6 +4,7 @@ from typing import Literal
 
 VideoFamily = Literal["seedance-2.0","seedance-2.0-fast","seedance-2.0-mini",
                       "seedance-2.5","seedance-2.5-flash","minimax-h3","wan3"]
+VideoProtocol = Literal["ark","wan","minimax","openrouter"]
 
 
 @dataclass(frozen=True)
@@ -13,6 +14,10 @@ class VideoModel:
     connection: str
     limits: tuple[int,int,int]
     suggestions: tuple[str,...]
+
+    @property
+    def protocol_field(self):
+        return "seedance_protocol" if self.connection=="video" else self.connection+"_protocol"
 
 
 MODELS={

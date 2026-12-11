@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit
 from typing import Annotated, Literal
 
 import httpx
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, StringConstraints, field_validator, model_validator
 from .domain import StrictModel
 from .media_usage import MediaKind, provider_usage, track
 from .video_models import MODELS, VIDEO_LIMITS, VideoFamily
@@ -29,7 +29,7 @@ class ImageRejected(Rejected):
         super().__init__(f"{diagnostic['provider']} 生图请求被拒绝（HTTP {diagnostic['http_status']}）")
 
 
-MEDIA_SERVICES = ("ark","openai","speech","video","minimax","wan","cos")
+MEDIA_SERVICES = ("ark","openai","speech","video","minimax","wan","storage")
 COS_HOST = re.compile(r"(?P<bucket>[a-z0-9-]+-[0-9]+)\.cos\.(?P<region>[a-z0-9-]+)\.myqcloud\.com")
 ASSET_URI = re.compile(r"asset://[A-Za-z0-9_-]{1,180}")
 QWEN_ASR_PATH = "/services/aigc/multimodal-generation/generation"
@@ -38,9 +38,12 @@ MAX_VIDEO_CONCURRENCY = 32
 VideoConcurrency = Annotated[int,Field(ge=1,le=MAX_VIDEO_CONCURRENCY)]
 
 
-class VideoConcurrencyEdit(StrictModel):
-    family: VideoFamily
+class VideoGenerationSettings(StrictModel):
     limit: VideoConcurrency
+
+
+class VideoConcurrencyEdit(VideoGenerationSettings):
+    family: VideoFamily
 
 
 class MediaProfile(StrictModel):
@@ -60,8 +63,11 @@ class MediaProfile(StrictModel):
     video_base: str = ""
     minimax_base: str = ""
     wan_base: str = ""
-    cos_base: str = ""
-    cos_secret_id: str = Field(default="",max_length=128)
+    storage_base: str = ""
+    storage_bucket: str = Field(default="",pattern=r"^(?:[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$")
+    storage_region: Annotated[str,StringConstraints(strip_whitespace=True,pattern=r"^[a-zA-Z0-9-]{0,64}$")] = ""
+    storage_addressing_style: Literal["auto","virtual","path"] = "auto"
+    storage_access_key_id: str = Field(default="",max_length=128)
     minimax_protocol: Literal["minimax","ark"] = "minimax"
     wan_protocol: Literal["wan","ark"] = "wan"
     seedance_fast_model: str = Field(default="",max_length=160)
@@ -75,16 +81,42 @@ class MediaProfile(StrictModel):
     def optional_base(cls,value):
         return cls.valid_base(value) if value.strip() else ""
 
-    @field_validator("cos_base")
+    @model_validator(mode="before")
     @classmethod
-    def cos_bucket_url(cls,value):
+    def read_legacy_storage(cls,values):
+        if not isinstance(values,dict) or not ({"cos_base","cos_secret_id"}&values.keys()):
+            return values
+        values=values.copy()
+        if (access_key:=values.pop("cos_secret_id",None)) is not None:
+            values.setdefault("storage_access_key_id",access_key)
+        if (old_base:=values.pop("cos_base",None)) is None or "storage_base" in values:
+            return values
+        if not isinstance(old_base,str):
+            raise ValueError("请输入对象存储服务的 HTTPS Endpoint")
+        if not old_base.strip():
+            values.update(storage_base="",storage_bucket="")
+            return values
+        parsed=urlsplit(cls.valid_base(old_base))
+        match=COS_HOST.fullmatch(parsed.netloc)
+        if parsed.scheme!="https" or parsed.path or not match:
+            raise ValueError("旧存储桶地址无效，请填写 S3 兼容 Endpoint 和桶名")
+        bucket,region=match.group("bucket","region")
+        values.update(storage_base=f"https://cos.{region}.myqcloud.com",storage_bucket=bucket,
+                      storage_region=region,storage_addressing_style="virtual")
+        return values
+
+    @field_validator("storage_base")
+    @classmethod
+    def validate_storage_endpoint(cls,value):
         if not value.strip():
             return ""
         base=cls.valid_base(value)
-        parsed=urlsplit(base)
-        if parsed.scheme!="https" or parsed.path or not COS_HOST.fullmatch(parsed.netloc):
-            raise ValueError("请填写腾讯云 COS 存储桶的 HTTPS 域名")
+        if urlsplit(base).scheme!="https":
+            raise ValueError("请填写对象存储服务的 HTTPS Endpoint")
         return base
+
+    def storage_ready(self,secret):
+        return bool(self.storage_base and self.storage_bucket and self.storage_access_key_id.strip() and secret)
 
     @field_validator("ark_base","openai_base","speech_base")
     @classmethod
@@ -109,7 +141,7 @@ class MediaProfile(StrictModel):
         url=urlsplit(self.video_url())
         return f"{url.scheme}://{url.netloc.lower()}{url.path}\n{self.video_model()}"
 
-    def concurrency_limit(self):
+    def legacy_concurrency_limit(self):
         return self.video_concurrency_limits.get(self.concurrency_key(),DEFAULT_VIDEO_CONCURRENCY)
 
     def video_protocol(self):
@@ -134,7 +166,8 @@ class MediaProfile(StrictModel):
 
     def for_production(self,run):
         family=run["video_family"]
-        profile=self.model_copy(update={"video_family":family})
+        selection=run.get("video_configuration") or {}
+        profile=self.model_copy(update={**selection.get("settings",{}),"video_family":family})
         options=profile.resolution_options()
         saved=run.get("video_resolutions",{}).get(family)
         profile.generation_resolution=saved if saved in options else options[0]
@@ -201,7 +234,7 @@ class MediaEdit(MediaProfile):
     ark_key: SecretStr | None=None
     openai_key: SecretStr | None=None
     speech_key: SecretStr | None=None
-    cos_key: SecretStr | None=None
+    storage_key: SecretStr | None=Field(default=None,validation_alias=AliasChoices("storage_key","cos_key"))
 
 
 def image_type(header):

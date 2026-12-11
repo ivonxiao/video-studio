@@ -25,6 +25,11 @@ function generationBlocker(run,episode) {
 }
 const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 const active = (r) => ['queued', 'running'].includes(r.state);
+function connectionAction(error,open){
+  if(error.includes('配置对象存储'))return <Button onClick={()=>open('storage')}>配置对象存储</Button>;
+  if(error.includes('配置视频接口'))return <Button onClick={()=>open('video')}>配置视频模型</Button>;
+  return undefined;
+}
 const preparingStoryboard = run => run?.pipeline==='native_av'&&run.board?.released&&active(run)&&
   !run.video_confirmed&&!run.video_generation_active&&!run.redrawing_image&&!run.character_names_pending&&
   !run.analyzing_background&&!run.reparsing_evidence&&!run.reparsing_episodes&&!run.dialogue_plan_pending;
@@ -151,7 +156,7 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
       title={assetIssue?.status==='approved'?assetIssue.name+'已核准，可以重新生成本段。':job.segment_error}
       description={assetStep||undefined}
       action={needsAssetApproval(job.segment_error)?<Button onClick={()=>openAssets(job.segment_error)}>查看资产</Button>:
-        job.segment_error.includes('配置视频接口')?<Button onClick={openVideoSettings}>配置视频模型</Button>:undefined}/>}
+        connectionAction(job.segment_error,openVideoSettings)}/>}
     {!status&&!job.segment_error&&recentResult&&selectedTake?.origin&&<Alert type="success" showIcon
       title={<span role="status">本段已生成 V{selectedTake.number}</span>}/>}
     {play&&<><video key={play.id} className="studio-player" controls preload="metadata" src={base+'/'+play.id+'/file'}/>
@@ -177,7 +182,7 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
         '下次合成整集时将使用这个版本。'}</p>
       {error&&<Alert type="error" showIcon title={error} description={assetStep||undefined}
         action={needsAssetApproval(error)?<Button onClick={()=>openAssets(error)}>查看资产</Button>:
-          error.includes('配置视频接口')?<Button onClick={()=>{setDialog(null);openVideoSettings();}}>配置视频模型</Button>:undefined}/>}</Modal></section>;
+          connectionAction(error,tab=>{setDialog(null);openVideoSettings(tab);})}/>}</Modal></section>;
 }
 
 function SegmentReferenceImages({references,images,path,draft,updating}){
@@ -285,7 +290,7 @@ function SegmentPromptEditor({draft,onChange,images,shots,request,promptUrl,save
   </div>;
 }
 
-function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpisode,navigate,stopAction,openAsset}){
+function ShotPlan({run,path,act,busy,request,openVideoSettings,refreshModels,episodeId,openEpisode,navigate,stopAction,openAsset}){
   const [chosenEpisode,setChosenEpisode]=useState(null);
   const [selected,setSelected]=useState(null);
   const [confirm,setConfirm]=useState(null);
@@ -338,13 +343,26 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
   const failedAssetResolved=failedAsset?.status==='approved';
   const failedAssetStep=photoApprovalStep(failedAsset,run.board.images);
   const rejectedAsset=assetForApprovalError(run,confirmError);
+  const resolution=run.generation_resolution?.toUpperCase();
+  const generationSummary=confirm&&[
+    !confirm.id&&`处理剩余 ${pending.length} 集`,
+    confirm.newCount>0&&`生成 ${confirm.newCount} 段${resolution?`（${resolution}）`:''}`,
+    confirm.resumeCount>0&&`继续 ${confirm.resumeCount} 段`,
+    confirm.reusedCount>0&&`复用 ${confirm.reusedCount} 段`,
+  ].filter(Boolean).join('，');
   const generationJobs=run.episodes.flatMap(ep=>ep.jobs);
   const runningCount=generationJobs.filter(job=>job.video_status==='running').length;
   const waitingCount=generationJobs.filter(job=>job.video_status==='waiting').length;
   const assemblingVideo=run.video_generation_active&&!run.segment_mode&&!runningCount&&!waitingCount&&!run.video_preparing_references;
   const editable=review||(['needs_model','needs_services','failed','design'].includes(run.state)&&!run.board?.released);
   const promptUrl=job&&path+'/'+run.id+'/episodes/'+episode.id+'/jobs/'+job.start+'/prompt';
-  const switchModel=family=>act(path+'/'+run.id+'/video-model',{family,revision:run.board.revision});
+  const videoModels=run.video_models||[];
+  async function switchModel(value){
+    const model=videoModels.find(option=>option.value===value);
+    if(model&&await act(path+'/'+run.id+'/video-model',{
+      family:model.family,preset_id:model.preset_id,revision:run.board.revision,
+    }))notice.success({content:'已切换视频模型',duration:10});
+  }
   function openAssetIssue(error){
     openAsset(assetForApprovalError(run,error)?.id);
   }
@@ -394,13 +412,16 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
       notice.success({content:'提示词已保存，已重新核对本段对白',duration:10});
     }
   }
-  const modelControls=<Space wrap><Select aria-label="本版本视频模型" disabled={busy||!editable} value={run.video_family} options={run.video_models?.map(m=>({value:m.value,label:m.label+' · '+m.limits[0]+'–'+m.limits[1]+' 秒'}))}
-      onChange={switchModel}/>
+  const modelControls=<Space wrap><Select aria-label="本版本视频模型" disabled={busy||!editable}
+      value={run.video_model_selection??undefined} placeholder="选择已配置的视频模型" popupMatchSelectWidth={false}
+      options={videoModels.map(m=>({value:m.value,label:m.label+' · '+m.limits[0]+'–'+m.limits[1]+' 秒'}))}
+      notFoundContent={<Button size="small" type="link" onClick={openVideoSettings}>配置视频模型</Button>}
+      onOpenChange={open=>{if(open)void refreshModels();}} onChange={switchModel}/>
       <label>生成分辨率　<Select aria-label="生成分辨率" value={run.generation_resolution}
         disabled={busy||!!run.segment_request||!['design','needs_model','needs_services','storyboard_review','review','final_review','completed'].includes(run.state)}
         options={(run.resolution_options||[]).map(value=>({value,label:value.toUpperCase()}))}
         onChange={resolution=>act(path+'/'+run.id+'/video-resolution',{resolution,revision:run.board.revision})}/></label></Space>;
-  const modelNote=review&&<p>切换模型会重新编排分段、台词和提示词。手工修改按模型和分段保存，切回时可继续使用。</p>;
+  const modelNote=review&&<p>切换模型系列会重新编排分段、台词和提示词。手工修改按模型系列和分段保存，切回时可继续使用。</p>;
   return <section id="shot-plan" className="studio-card stage-card">
     {noticeContext}
     <div className="pane-title"><h2>{episodeId?'第 '+episode.position+' 集':'分镜与提示词'}</h2>
@@ -512,14 +533,11 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
             setConfirm(null);
           }
         }}>
-        <p>{confirm?.regenerate?'将按当前分镜和提示词重新生成'+confirm.label+'的所有分段，旧版本会保留。':
-          confirm?.id?'只处理'+confirm.label+'，完成后停在本集。':'按集处理本制作版本中尚未完成的 '+pending.length+' 集。'}</p>
-        {confirm&&<p>新提交 {confirm.newCount} 段{!confirm.regenerate&&'，恢复已提交任务 '+confirm.resumeCount+' 段，复用已选视频 '+confirm.reusedCount+' 段'}。
-          新提交的分段按 {run.generation_resolution?.toUpperCase()} 生成有声视频，接口按实际调用计费。</p>}
+        {generationSummary&&<p>{generationSummary}</p>}
         {confirmError&&<Alert type="error" showIcon title={confirmError}
           description={photoApprovalStep(rejectedAsset,run.board.images)||undefined}
           action={needsAssetApproval(confirmError)?<Button onClick={()=>openAssetIssue(confirmError)}>{rejectedAsset?'处理'+rejectedAsset.name:'查看资产'}</Button>:
-            confirmError.includes('配置视频接口')?<Button onClick={()=>{setConfirm(null);openVideoSettings();}}>配置视频模型</Button>:undefined}/>}
+            connectionAction(confirmError,tab=>{setConfirm(null);openVideoSettings(tab);})}/>}
       </Modal>
       <Drawer open={!!job} onClose={()=>{if(!edit&&!lineEdit){setSelected(null);setDialogueFocus(null);}}}
         afterOpenChange={open=>{
@@ -862,7 +880,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     {view==='delivery'&&run&&(!episodeRoute||run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
       <ShotPlan key={run.id+(episodeRoute?.episode||'')} run={run} path={path} act={act} busy={busy} request={request}
         episodeId={episodeRoute?.episode} openEpisode={openEpisode} navigate={key=>{setSelected(run.id);navigate(key);}} stopAction={stopAction}
-        openVideoSettings={()=>setSettings('video')} openAsset={id=>{
+        openVideoSettings={tab=>setSettings(tab==='storage'?'storage':'video')} refreshModels={load} openAsset={id=>{
           setRequestedAsset(id);setSelected(run.id);navigate('assets');
         }}/>}
     {episodeRoute&&runs&&(!run||!run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
@@ -913,8 +931,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
     </Modal>
     <Drawer open={!!source} onClose={()=>setSource(null)} title={source&&'原片 · 第 '+source.position+' 集'} size="large">
       {source&&<video controls autoPlay className="studio-player" src={'/api/projects/'+project.id+'/videos/'+source.id+'/file'}/>}</Drawer>
-    {settings && <Modal open title="制作模型" width={660} onCancel={()=>setSettings(false)} footer={null}>
-      <ModelSettings embedded request={request} initialTab={settings==='video'?'video':missing[0]||'image'} family={run?.video_family}
+    {settings && <Modal open title="制作模型" width={660} onCancel={()=>{setSettings(false);void load();}} footer={null}>
+      <ModelSettings embedded request={request} initialTab={typeof settings==='string'?settings:missing[0]||'image'} family={run?.video_family}
         continueMedia={missing.length>0} onMediaSaved={async()=>{
           if(missing.length && !await resume())throw new Error('配置已保存，可回到任务继续制作。');
           if(!missing.length)await load();

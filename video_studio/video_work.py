@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from copy import deepcopy
 import fcntl
-from hashlib import sha256
 import json
 import logging
 from threading import RLock
@@ -17,14 +16,14 @@ from .render_services import MAX_VIDEO_CONCURRENCY, ServiceFailure
 
 
 @contextmanager
-def model_slot(root,profile,configured_limit):
-    folder=root/"video-slots"/sha256(profile.concurrency_key().encode()).hexdigest()
+def video_slot(root,configured_limit):
+    folder=root/"video-slots"/"global"
     folder.mkdir(parents=True,exist_ok=True)
     while True:
         check_run_active()
-        limit=configured_limit()
         with (folder/"allocator.lock").open("a") as allocator:
             fcntl.flock(allocator,fcntl.LOCK_EX)
+            limit=configured_limit()
             slot=None
             occupied=0
             for path in folder.iterdir():
@@ -142,12 +141,7 @@ class VideoTake:
         self.batch.manager.submit_once(run,job,field,submit,save=self.save)
 
     def render(self,directory,services):
-        def configured_limit():
-            with self.batch.manager.store.connect() as conn:
-                profile=self.batch.manager.profile(conn)
-            key=services.profile.concurrency_key()
-            return profile.video_concurrency_limits.get(key,services.profile.concurrency_limit())
-        with model_slot(self.root,services.profile,configured_limit):
+        with video_slot(self.root,self.batch.manager.video_concurrency):
             try:
                 self.job["generation_phase"]="running"
                 if self.request is not None:
@@ -221,26 +215,25 @@ def render_scope(manager,run,directory,scope,services):
     def render(episode,index):
         VideoTake(batch,episode,index).render(directory,services)
     errors=[]
-    limit=services.profile.concurrency_limit()
-    with ThreadPoolExecutor(max_workers=limit) as pool:
+    with ThreadPoolExecutor(max_workers=MAX_VIDEO_CONCURRENCY) as pool:
         queue=iter(work)
         running=set()
-        for ep,index in queue:
-            running.add(_enqueue(pool,render,ep,index))
-            if len(running)==limit:
+        while True:
+            if not errors:
+                limit=manager.video_concurrency()
+                while len(running)<limit:
+                    item=next(queue,None)
+                    if item is None:
+                        break
+                    running.add(_enqueue(pool,render,*item))
+            if not running:
                 break
-        while running:
-            done,running=wait(running,return_when=FIRST_COMPLETED)
+            done,running=wait(running,timeout=.25,return_when=FIRST_COMPLETED)
             for future in done:
                 try:
                     future.result()
                 except Exception as error:
                     errors.append(error)
-            if not errors:
-                for _ in done:
-                    item=next(queue,None)
-                    if item is not None:
-                        running.add(_enqueue(pool,render,*item))
     for kind in (UnknownSubmission,ProductionStopped):
         if error:=next((e for e in errors if isinstance(e,kind)),None):
             raise error
@@ -259,9 +252,6 @@ def render_requests(manager,run,directory):
     run.pop("segment_request",None)
     run["segment_mode"]=True
     run["state"]="running"
-    with manager.store.connect() as conn:
-        profile=manager.profile(conn).for_production(run)
-    limit=profile.concurrency_limit()
     for req in active:
         if req.get("status")=="running":
             req["status"]="waiting"
@@ -271,12 +261,12 @@ def render_requests(manager,run,directory):
         ep,i,_=segment_versions.locate(run,req["episode"],req["start"])
         with manager.store.connect() as conn:
             profile=manager.profile(conn).for_production(run).for_video_task(req.get("profile"))
-            keys=manager.keys(conn)
+            keys=manager.video_keys_for(conn,run,profile)
         if not keys.get(profile.video_service()) or not profile.video_url() or not profile.video_model():
             raise native_av.MissingServices("video")
         VideoTake(batch,ep,i,req).render(directory,manager.video_services(profile,keys))
 
-    def claim(stopping):
+    def claim(stopping,limit):
         queue=run["segment_queue"]
         if stopping:
             queue.clear()
@@ -349,10 +339,11 @@ def render_requests(manager,run,directory):
 
     running={}
     initial=True
-    with ThreadPoolExecutor(max_workers=limit) as pool:
+    with ThreadPoolExecutor(max_workers=MAX_VIDEO_CONCURRENCY) as pool:
         while True:
+            limit=manager.video_concurrency()
             if len(running)<limit:
-                for req in batch.commit(claim,persist=initial):
+                for req in batch.commit(lambda stopping:claim(stopping,limit),persist=initial):
                     running[req["id"]]=(req,_enqueue(pool,render,req))
                 initial=False
             if not running:

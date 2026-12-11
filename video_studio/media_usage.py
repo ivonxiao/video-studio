@@ -43,6 +43,11 @@ class MediaPrice(StrictModel):
             raise ValueError("缓存命中单价适用于按输入与输出 tokens 计价")
         return self
 
+    def supports(self, kind: MediaKind):
+        if self.mode in {"image", "image_tokens"}:
+            return kind=="image"
+        return self.mode!="second" or kind!="image"
+
     def cost(self, usage):
         if self.mode=="io_tokens":
             inputs=usage.get("input_tokens")

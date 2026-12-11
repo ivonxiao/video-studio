@@ -1161,10 +1161,14 @@ def conform_av(source,dest,ep,frames,requested,*,real_time=False,keep_duration=F
 
 
 def render(manager,run,ep,folder,services):
+    from .video_work import video_slot
+
     ep["stage"]="visual"
     manager.save(run)
     for i,(job,cues) in enumerate(zip(ep["jobs"],dialogue_by_job(ep))):
-        if not job.get("done"):render_job(manager,run,ep,folder,job,i,cues,services)
+        if not job.get("done"):
+            with video_slot(manager.root,manager.video_concurrency):
+                render_job(manager,run,ep,folder,job,i,cues,services)
     ep["stage"]="assembling"
     manager.save(run)
     from .segment_versions import selected_take,take_frames,file_for

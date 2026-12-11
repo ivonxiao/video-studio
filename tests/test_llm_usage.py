@@ -25,35 +25,78 @@ from video_studio.model_errors import ModelFailure
 
 
 class ModelUsageTest(TestCase):
-    def test_new_video_connection_can_be_priced_before_activation(self):
+    def test_new_video_connection_saves_price_before_activation(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
             services="/api/production/services"
             presets="/api/production/media-presets"
+            client.patch(services,json=dict(video_key="current-secret",video_base="https://current.example/v3",
+                         seedance_20_model="current-alias",wan_model="without-key",wan_base="https://wan.example/api/v1")).raise_for_status()
             active=client.get(services).raise_for_status().json()["profile"]
             request=dict(kind="video",family="seedance-2.0-mini",name="备用视频渠道",
                          connection=dict(model="custom-video-alias",base_url="https://video.example/v3/",
-                                         api_key="saved-channel-secret",video_protocol="ark"))
+                                         api_key="saved-channel-secret",video_protocol="ark"),
+                         price=dict(mode="tokens",unit_rate=7))
+            rejected=client.put(presets,json={**request,"price":dict(mode="image",unit_rate=7)})
+            self.assertEqual(rejected.status_code,422)
+            self.assertEqual(client.get(presets).raise_for_status().json(),[])
             response=client.put(presets,json=request).raise_for_status()
             self.assertNotIn(request["connection"]["api_key"],response.text)
             saved=response.json()["profiles"][0]
             self.assertEqual(client.get(services).json()["profile"],active)
-            price=dict(mode="tokens",unit_rate=7)
-            priced=client.put("/api/costs/pricing",json=dict(model_key=saved["cost_model"]["key"],price=price))
-            self.assertEqual(priced.raise_for_status().status_code,200)
+            pricing=client.get("/api/costs/pricing").raise_for_status().json()
+            priced=next(row["price"] for row in pricing if row["key"]==saved["cost_model"]["key"])
+            self.assertEqual(priced["unit_rate"],7)
+
+            manager=Production(ProjectStore(Path(tmp)))
+            project,run_id=(str(uuid4()) for _ in range(2))
+            client.post("/api/projects",json=dict(id=project,title="分集交付")).raise_for_status()
+            run=dict(id=run_id,project_id=project,state="design",pipeline="native_av",video_family="seedance-2.0",
+                     episodes=[],agent=dict(phase="planning",assets=[]),board=dict(released=False,revision=1,images={}))
+            with manager.store.connect() as conn:
+                conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(run_id,project,"test",run["state"],json.dumps(run)))
+            path=f"/api/projects/{project}/productions"
+            public=client.get(path).raise_for_status().json()[0]
+            self.assertEqual([option["label"] for option in public["video_models"]],["current-alias","备用视频渠道 · custom-video-alias"])
+            self.assertEqual(public["video_model_selection"],"seedance-2.0")
+            switched=client.post(f"{path}/{run_id}/video-model",json=dict(
+                family="seedance-2.0-mini",preset_id=saved["id"],revision=1)).raise_for_status().json()
+            self.assertEqual(switched["video_model_selection"],saved["id"])
+            self.assertEqual(client.get(services).json()["profile"],active)
+            with manager.store.connect() as conn:
+                run=manager.read(conn,run_id,project)
+                profile=manager.profile(conn).for_production(run)
+                self.assertEqual(profile.video_model(),"custom-video-alias")
+                self.assertEqual(profile.video_url(),"https://video.example/v3")
+                self.assertEqual(manager.video_keys_for(conn,run,profile)["video"],"saved-channel-secret")
 
             applied=client.post(f"{presets}/{saved['id']}/activate").raise_for_status().json()["profile"]
             self.assertEqual(applied["video_family"],active["video_family"])
             self.assertEqual(applied["seedance_mini_model"],"custom-video-alias")
             self.assertEqual(applied["video_base"],"https://video.example/v3")
-            manager=Production(ProjectStore(Path(tmp)))
             with manager.store.connect() as conn:
                 self.assertEqual(manager.keys(conn)["video"],request["connection"].pop("api_key"))
+
+            legacy=client.post(f"{path}/{run_id}/video-model",json=dict(
+                family="seedance-2.0-mini",revision=switched["board"]["revision"])).raise_for_status().json()
+            self.assertEqual(legacy["video_model_selection"],saved["id"])
+            self.assertEqual([row["value"] for row in legacy["video_models"]],["seedance-2.0",saved["id"]])
+
+            for key,expected in (("saved-channel-secret",2),("other-account-secret",3)):
+                client.patch(services,json=dict(video_key=key,video_base=applied["video_base"])).raise_for_status()
+                choices=client.get(path).raise_for_status().json()[0]["video_models"]
+                self.assertEqual(len(choices),expected)
 
             request.update(id=saved["id"],name="更新名称")
             client.put(presets,json=request).raise_for_status()
             request["connection"]["base_url"]="https://other.example/v3"
             self.assertEqual(client.put(presets,json=request).status_code,409)
+            request["connection"]["base_url"]="https://video.example/v3"
+            request.pop("price")
+            request.update(clear_price=True,expected_model_key=saved["cost_model"]["key"])
+            client.put(presets,json=request).raise_for_status()
+            prices=client.get("/api/costs/pricing").raise_for_status().json()
+            self.assertIsNone(next(row["price"] for row in prices if row["key"]==saved["cost_model"]["key"]))
 
     def test_seedance_output_tokens_are_priced_without_input_tokens(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
@@ -521,7 +564,21 @@ class ModelUsageTest(TestCase):
         self.assertEqual((candidate["name"],candidate["sample"]),("new:key",78))
         self.assertFalse(run["agent"]["issues"])
 
-    def test_large_analysis_video_uses_one_temporary_cos_url_across_retries(self):
+    def test_s3_signing_region_uses_override_endpoint_or_default(self):
+        from video_studio.object_storage import connect_storage
+
+        for host,override,expected in (
+            ("s3.dualstack.eu-west-2.amazonaws.com","","eu-west-2"),
+            ("cos.ap-shanghai.myqcloud.com","","ap-shanghai"),
+            ("objects.example.test","","us-east-1"),
+            ("s3.eu-west-2.amazonaws.com","eu-central-1","eu-central-1"),
+        ):
+            with self.subTest(host=host,override=override),patch("boto3.client") as client:
+                profile=MediaProfile(storage_base="https://"+host,storage_region=override)
+                connect_storage(profile,"synthetic-key")
+                self.assertEqual(client.call_args.kwargs["region_name"],expected)
+
+    def test_large_analysis_video_uses_legacy_storage_across_retries(self):
         signed="https://assets-123.cos.ap-shanghai.myqcloud.com/analysis.mp4?signature=temporary"
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
@@ -550,6 +607,8 @@ class ModelUsageTest(TestCase):
                 result=director.ask(config,"analyse",{},[("short",short),("long",long)],episode_scan.EpisodeScan)
             self.assertEqual(result.assets,[])
             self.assertEqual(requests,[["data:video/mp4;base64,c2hvcnQ=",signed]]*2)
+            self.assertEqual(storage.call_args.kwargs["endpoint_url"],"https://cos.ap-shanghai.myqcloud.com")
+            self.assertEqual(storage.call_args.kwargs["config"].s3["addressing_style"],"virtual")
             cos.put_object.assert_called_once()
             uploaded=cos.put_object.call_args.kwargs
             self.assertEqual(uploaded["ContentType"],"video/mp4")
@@ -563,9 +622,12 @@ class ModelUsageTest(TestCase):
             project=str(uuid4())
             endpoint=f"/api/projects/{project}"
             client.post("/api/projects",json=dict(id=project,title="短剧")).raise_for_status()
-            host="assets-123.cos.ap-shanghai.myqcloud.com"
-            client.patch("/api/production/services",json=dict(cos_base=f"https://{host}",
-                cos_secret_id="storage-id",cos_key="storage-secret")).raise_for_status()
+            host="objects.example.test"
+            storage_settings=dict(storage_base=f"https://{host}",
+                storage_bucket="analysis-media",storage_region="us-east-1",storage_addressing_style="path",
+                storage_access_key_id="storage-id",storage_key="storage-secret")
+            services="/api/production/services"
+            client.patch(services,json=storage_settings).raise_for_status()
             fields=dict(base_url="https://example.test",protocol="chat_completions",api_key="test")
             root=Path(tmp)
             paths=[root/name for name in ("episode.mp4","same-video.mp4")]
@@ -605,13 +667,20 @@ class ModelUsageTest(TestCase):
                 cos.put_object.assert_called_once()
                 uploaded=cos.put_object.call_args.kwargs
                 params={key:uploaded[key] for key in ("Bucket","Key")}
+                self.assertEqual(params["Bucket"],"analysis-media")
+                self.assertEqual(storage.call_args.kwargs["endpoint_url"],f"https://{host}")
+                self.assertEqual(storage.call_args.kwargs["config"].s3["addressing_style"],"path")
                 self.assertIn(f"/analysis-videos/{project}/",params["Key"])
                 self.assertEqual(cos.head_object.call_count,3)
                 self.assertTrue(all(call.kwargs==params for call in cos.head_object.call_args_list))
                 self.assertTrue(all(call.kwargs==dict(Params=params,ExpiresIn=3600)
                                     for call in cos.generate_presigned_url.call_args_list))
                 cos.delete_object.assert_not_called()
+                client.patch(services,json=dict(storage_base="https://other.example.test",storage_key="other-secret")).raise_for_status()
                 self.assertEqual(client.delete(endpoint).status_code,204)
+                cos.delete_object.assert_not_called()
+                client.patch(services,json=storage_settings).raise_for_status()
+                Production(ProjectStore(root)).recover()
                 cos.delete_object.assert_called_once_with(**params)
                 self.assertFalse((root/"analysis-uploads"/project).exists())
 

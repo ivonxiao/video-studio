@@ -2,11 +2,13 @@ import React,{useEffect,useState} from 'react';
 import VisionSettings from './vision-settings.jsx';
 import {ModelPriceEditor} from './media-pricing.jsx';
 import MediaPresetDialog from './media-preset-dialog.jsx';
-import {Alert,AutoComplete,Button,Checkbox,Form,Input,InputNumber,Select,Space,Spin,Tabs} from 'antd';
+import VideoGenerationSettings from './video-generation-settings.jsx';
+import {Alert,AutoComplete,Button,Checkbox,Form,Input,Select,Space,Spin,Tabs} from 'antd';
+import {PlusOutlined} from '@ant-design/icons';
 
 const sections=[
   {key:'vision',label:'文本与视觉'}, {key:'image',label:'图片定稿'},
-  {key:'video',label:'音画生成'}, {key:'speech',label:'原片转写（ASR）'}, {key:'cos',label:'对象存储'},
+  {key:'video',label:'音画生成'}, {key:'speech',label:'原片转写（ASR）'}, {key:'storage',label:'对象存储'},
 ];
 
 export default function ModelSettings({request,embedded=false,afterSave,initialTab,family,continueMedia=false,onMediaSaved}) {
@@ -16,15 +18,16 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   const [notice,setNotice]=useState(null);
   const [error,setError]=useState('');
   const provider=Form.useWatch('image_provider',{form,preserve:true});
-  const initial=initialTab||(!embedded && new URLSearchParams(window.location.search).get('tab'))||'vision';
+  const requestedTab=initialTab||(!embedded && new URLSearchParams(window.location.search).get('tab'))||'vision';
+  const initial={cos:'storage',generation:'video'}[requestedTab]||requestedTab;
   const [tab,setTab]=useState(sections.some(item=>item.key===initial)?initial:'vision');
   const [mediaOpened,setMediaOpened]=useState(tab!=='vision');
   const [editingFamily,setEditingFamily]=useState(null);
   const [makeDefault,setMakeDefault]=useState(false);
-  const [concurrencyDraft,setConcurrencyDraft]=useState(null);
   const [presets,setPresets]=useState([]);
   const [presetId,setPresetId]=useState(null);
   const [presetEditor,setPresetEditor]=useState(null);
+  const [priceRevision,setPriceRevision]=useState(0);
   const [presetNotice,setPresetNotice]=useState('');
   const [presetError,setPresetError]=useState('');
   const models=settings?.video_models||[];
@@ -44,19 +47,6 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   const videoBase=videoFields[connection+'_base'];
   const resolvedVideoBase=videoBase||(connection==='video'?videoFields.ark_base:'');
   const savedVideoBase=settings?.profile[connection+'_base']||(connection==='video'?settings?.profile.ark_base:'');
-  const concurrency=settings?.video_concurrency;
-  const defaultConcurrency=concurrency?.default??5;
-  const savedConcurrency=(resolvedVideoBase||'').trim().replace(/\/+$/,'')===savedVideoBase&&
-    videoFields.model?.trim()===settings?.profile[video?.field]?.trim()
-    ?concurrency?.limits[video?.value]??defaultConcurrency:defaultConcurrency;
-  let usesSeedanceAssets=false;
-  if(connection==='video'){
-    try{
-      const host=new URL(videoBase||settings?.profile.ark_base).hostname.replace(/\.$/,'');
-      usesSeedanceAssets=host==='fzyinghe.com'||host.endsWith('.fzyinghe.com');
-    }catch{}
-  }
-  const taskPath=protocol==='ark'?'/contents/generations/tasks':protocol==='minimax'?'/video_generation':'/services/aigc/video-generation/video-synthesis';
   const pricedTab=['image','video','speech'].includes(tab);
 
   function savedModel(data){
@@ -102,7 +92,7 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
 
   function applySettings(saved){
     setSettings(saved);
-    if(tab==='video'){setMakeDefault(false);setConcurrencyDraft(null);}
+    if(tab==='video')setMakeDefault(false);
     form.setFieldsValue({...saved.profile,...Object.fromEntries(Object.keys(saved.configured).map(key=>[key+'_key','']))});
   }
 
@@ -111,9 +101,6 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     const changes=Object.fromEntries(Object.entries(fields).filter(([key,value])=>
       key.endsWith('_key')?Boolean(value):value!==settings.profile[key]));
     if(tab==='video'&&!family&&makeDefault)changes.video_family=video.value;
-    if(tab==='video'&&concurrencyDraft!==null){
-      changes.video_concurrency_edit={family:video.value,limit:concurrencyDraft};
-    }
     for(const service of Object.keys(settings.configured)){
       if(changes[service+'_key'])changes[service+'_base']=fields[service+'_base'];
     }
@@ -133,7 +120,8 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   }
   function presetSaved(result){
     setPresets(result.profiles);setPresetId(result.id);setPresetEditor(null);
-    setPresetError('');setPresetNotice('模型配置已保存到列表');
+    setPriceRevision(revision=>revision+1);
+    setPresetError('');setPresetNotice('模型配置已保存');
   }
   async function applyPreset(){
     setBusy(true);setPresetError('');setPresetNotice('');
@@ -167,7 +155,7 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
           <Checkbox checked={makeDefault} onChange={e=>{setMakeDefault(e.target.checked);setNotice(null);}}>保存时设为新项目默认模型</Checkbox>}>
           <Select aria-label="视频模型" value={video.value} options={models.map(m=>({value:m.value,
             label:m.label+(m.value===settings.profile.video_family?'（新项目默认）':'')}))}
-            onChange={value=>{setEditingFamily(value);setMakeDefault(false);setConcurrencyDraft(null);setNotice(null);setPresetId(null);}}/></Form.Item>}
+            onChange={value=>{setEditingFamily(value);setMakeDefault(false);setNotice(null);setPresetId(null);}}/></Form.Item>}
       <Form.Item name={video.field} key={video.field} label="模型 ID" extra={'可选官方 ID 或填写中转站别名。当前分镜按每段 '+video.limits[0]+'–'+video.limits[1]+' 秒、最多 '+video.limits[2]+' 张参考图编排。'}>
         <AutoComplete options={video.suggestions.map(value=>({value}))} placeholder="选择或输入模型 ID"/></Form.Item>
       {routes[connection]&&<Form.Item name={connection+'_protocol'} key={connection+'_protocol'} label="接口协议">
@@ -176,20 +164,16 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
         extra={connection==='video'?'各 Seedance 变体共用此视频连接。留空沿用已有方舟连接；使用中转站时填写其完整基地址和密钥。':'填写服务商或中转站提供的基地址，包含版本路径。'}>
         <Input autoComplete="off" placeholder={protocol==='ark'?'https://服务商地址/api/v3':'https://服务商地址'+routes[connection]?.suffix}/></Form.Item>
       {secret(connection,'视频接口密钥')}
-      <Form.Item label="视频生成并发数" extra="同一接口地址和模型 ID 在不同剧之间共享这个上限，超出的任务自动排队。">
-        <InputNumber aria-label="视频生成并发数" value={concurrencyDraft??savedConcurrency} min={1}
-          max={concurrency?.max} precision={0} onChange={setConcurrencyDraft}/>
-      </Form.Item>
-      <p className="model-hint">创建任务地址　{(videoBase||((connection==='video')?settings.profile.ark_base:''))?.replace(/\/+$/,'')||'Base URL'}{taskPath}</p>
-      {usesSeedanceAssets&&<p className="model-hint">Seedance 会使用 COS 准备参考图。<Button type="link" onClick={()=>changeTab('cos')}>配置对象存储</Button></p>}
     </>,
     speech:<><p className="model-hint">含音轨的分集优先读取内嵌文本字幕。缺少字幕时，用转写模型提取带时间戳的原文。</p>
       {field('speech_base','转写接口地址','OpenAI 兼容基地址，或千问多模态接口完整地址')}
       {field('speech_model','转写模型','例如 qwen-audio-3.1-asr-flash 或 whisper-1')}{secret('speech','转写密钥')}</>,
-    cos:<><p className="model-hint">较大的原片视频使用腾讯云 COS 的限时 HTTPS 地址。Seedance 中转也用同一个桶准备参考图。</p>
-      {field('cos_base','COS 存储桶域名','https://存储桶名称-APPID.cos.地域.myqcloud.com')}
-      {field('cos_secret_id','COS SecretId','输入存储桶访问密钥的 SecretId')}
-      {secret('cos','COS SecretKey')}</>,
+    storage:<><p className="model-hint">通过 S3 兼容接口上传媒体文件并签发限时 HTTPS 访问链接。</p>
+      {field('storage_base','S3 Endpoint','https://s3.example.com')}
+      {field('storage_bucket','存储桶名称','填写服务商提供的桶名')}
+      {field('storage_region','区域（选填）','留空按 Endpoint 判断，默认 us-east-1')}
+      {field('storage_access_key_id','Access Key ID','填写存储访问密钥 ID')}
+      {secret('storage','Secret Access Key')}</>,
   };
   return <>
     {!embedded&&<header className="masthead"><span>Video Studio</span><a href="/#/">返回短剧项目</a></header>}
@@ -208,7 +192,7 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
                       label:preset.name+' · '+preset.cost_model.model,value:preset.id}))}
                     onChange={id=>{setPresetId(id);setPresetError('');setPresetNotice('');}}/></Form.Item>
                   <Space wrap>
-                    <Button type="primary" disabled={busy} onClick={()=>setPresetEditor({mode:'new'})}>新增配置</Button>
+                    <Button type="primary" icon={<PlusOutlined/>} disabled={busy} onClick={()=>setPresetEditor({mode:'new'})}>新增配置</Button>
                     <Button disabled={busy||!currentPriceModel||!sameConnection} onClick={()=>setPresetEditor({mode:'capture'})}>保存当前连接</Button>
                     {selectedPreset&&<>
                       <Button disabled={busy} onClick={()=>setPresetEditor({mode:'edit',preset:selectedPreset})}>编辑所选配置</Button>
@@ -219,12 +203,13 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
                   {presetNotice&&<Alert type="success" showIcon title={presetNotice}/>}
                 </fieldset>
               </>}{media[item.key]}
-              {tab===item.key&&pricedTab&&(priceModel?<ModelPriceEditor key={priceModel.key} request={request} model={priceModel}
+              {tab===item.key&&pricedTab&&(priceModel?<ModelPriceEditor key={priceModel.key+'-'+priceRevision} request={request} model={priceModel}
                 heading={selectedPreset?'所选配置的计费单价':'计费单价'}/>:
                 <fieldset className="provider-fields"><legend>计费单价</legend><p className="model-hint">保存接口地址和模型 ID 后可设置单价。</p></fieldset>)}
               <Button type="primary" loading={busy} onClick={save}>
                 {continueMedia?'保存并继续制作':'保存配置'}</Button>
                 {tab===item.key&&notice&&<Alert type={notice.type} showIcon title={notice.message}/>}</>:!error&&<Spin/>}
+              {tab==='video'&&item.key==='video'&&<VideoGenerationSettings request={request}/>}
             </div>}))}/>
       </Form>
       {presetEditor&&<MediaPresetDialog request={request} kind={tab} editor={presetEditor} provider={provider}

@@ -6,7 +6,7 @@ from uuid import UUID
 from pydantic import AfterValidator, Field, SecretStr, StringConstraints, model_validator
 
 from .domain import StrictModel
-from .media_usage import MediaKind
+from .media_usage import MediaKind, MediaPrice
 from .render_services import MediaProfile
 from .video_models import MODELS, VideoFamily
 
@@ -26,11 +26,17 @@ class PresetSave(StrictModel):
     id: UUID | None = None
     expected_model_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
     connection: PresetConnection | None = None
+    price: MediaPrice | None = None
+    clear_price: bool = False
 
     @model_validator(mode="after")
     def match_family(self):
         if (self.kind == "video") != (self.family is not None):
             raise ValueError("请为视频配置选择模型系列")
+        if self.price and not self.price.supports(self.kind):
+            raise ValueError("当前模型不支持这个计费单位")
+        if self.price is not None and self.clear_price:
+            raise ValueError("请先选择保存或清空单价")
         if self.connection:
             if (self.kind == "image") != (self.connection.image_provider is not None):
                 raise ValueError("请为图片配置选择接口类型")

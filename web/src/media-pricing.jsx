@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Form,Input,InputNumber,Select,Space,Spin} from 'antd';
+import {Alert,Button,Form,Input,InputNumber,Select,Spin} from 'antd';
 
 const units={image:'按张数',second:'按时长',tokens:'按总 tokens',
   io_tokens:'按输入与输出 tokens',image_tokens:'按文本与图像 tokens'};
@@ -19,21 +19,32 @@ export function serializePrice(values){
     ...Object.fromEntries(priceFields[values.mode].map(([key])=>[key,values[key]]))}:null;
 }
 
-export function MediaPriceFields({model}){
+export function MediaPriceFields({model,optional=false}){
   const form=Form.useFormInstance();
   const mode=Form.useWatch('mode',form);
+  const hasRate=Form.useWatch(values=>(priceFields[values.mode]||[]).some(([key])=>values[key]!=null),form);
+  const needsRates=!optional||hasRate;
   const modes=model.kind==='image'?['image','tokens','io_tokens','image_tokens']:['second','tokens','io_tokens'];
   return <>
     <Form.Item name="mode" label="计费方式" extra={'此模型常用 '+units[model.default_mode]} rules={[{required:true}]}>
       <Select options={modes.map(value=>({value,label:units[value]}))}/>
     </Form.Item>
-    <Form.Item name="currency" label="币种" rules={[{required:true,pattern:/^[a-zA-Z]{3}$/,message:'请输入 3 位币种代码'}]}>
+    <Form.Item name="currency" label="计价币种" rules={[{required:needsRates,pattern:/^[a-zA-Z]{3}$/,message:'请输入 3 位币种代码'}]}>
       <Input maxLength={3} placeholder="CNY"/>
     </Form.Item>
     {(priceFields[mode]||[]).map(([key,label])=><Form.Item key={key} name={key} label={label}
-      rules={[{required:key!=='cached_input_rate',message:'请输入单价'}]}>
-      <InputNumber min={0} placeholder={key==='cached_input_rate'?'选填':undefined} style={{width:'100%'}}/>
+      rules={[{required:needsRates&&key!=='cached_input_rate',message:'请输入单价'}]}>
+      <InputNumber min={0} placeholder={optional||key==='cached_input_rate'?'选填':undefined} style={{width:'100%'}}/>
     </Form.Item>)}
+  </>;
+}
+
+export function MediaPriceDraft({model,optional,canClear,clearPending,onClear,saveLabel='保存单价'}){
+  if(clearPending)return <Alert type="info" showIcon title={'单价待清空，点击「'+saveLabel+'」后生效。'}
+    action={<Button size="small" onClick={()=>onClear(false)}>撤销清空</Button>}/>;
+  return <>
+    <MediaPriceFields model={model} optional={optional}/>
+    {canClear&&<Button type="link" onClick={()=>onClear(true)}>清空单价</Button>}
   </>;
 }
 
@@ -44,9 +55,11 @@ export function ModelPriceEditor({request,model,heading='计费单价'}){
   const [error,setError]=useState('');
   const [notice,setNotice]=useState('');
   const [reload,setReload]=useState(0);
+  const [clearPending,setClearPending]=useState(false);
 
   function setValues(value){
     setPrice(value??null);
+    setClearPending(false);
     form.resetFields();
     form.setFieldsValue(value||{currency:'CNY',mode:model.default_mode});
   }
@@ -77,14 +90,14 @@ export function ModelPriceEditor({request,model,heading='计费单价'}){
   }
 
   return <fieldset className="provider-fields"><legend>{heading}</legend>
-    <p className="model-hint">{model.model} · {model.endpoint}</p>
     {error&&<Alert type="error" showIcon title={error} action={price===undefined&&<Button onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
     {price===undefined&&!error&&<Spin/>}
     <Form component={false} form={form} layout="vertical" requiredMark={false} disabled={busy} onFinish={save}>
       {price!==undefined&&<>
-        <MediaPriceFields model={model}/>
-        <Space wrap><Button loading={busy} onClick={()=>form.submit()}>保存单价</Button>
-          {price&&<Button type="link" disabled={busy} onClick={()=>save(null)}>清空单价</Button>}</Space>
+        <MediaPriceDraft model={model} canClear={!!price} clearPending={clearPending} onClear={pending=>{
+          setClearPending(pending);setNotice('');setError('');
+        }}/>
+        <Button loading={busy} onClick={()=>clearPending?save(null):form.submit()}>保存单价</Button>
       </>}
     </Form>
     {notice&&<Alert type="success" showIcon title={notice}/>}

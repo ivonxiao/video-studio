@@ -1845,10 +1845,10 @@ class ProductionTest(unittest.TestCase):
 
         host="https://api-aigc.fzyinghe.com"
         profile=MediaProfile(video_family="seedance-2.0-mini",video_base=host+"/api/v3",
-                             seedance_mini_model="mini",cos_base="https://assets-123.cos.ap-shanghai.myqcloud.com",
-                             cos_secret_id="cos-id")
-        services=MediaServices(profile,{"video":"gateway-key","cos":"cos-key"})
-        signed="https://assets-123.cos.ap-shanghai.myqcloud.com/refs/image?signature=temp"
+                             seedance_mini_model="mini",storage_base="https://objects.example.test",
+                             storage_bucket="media-assets",storage_access_key_id="storage-id")
+        services=MediaServices(profile,{"video":"gateway-key","storage":"storage-key"})
+        signed="https://objects.example.test/media-assets/refs/image?signature=temp"
         responses=[
             {"data":{"groupId":"test-group"}},{"data":{"id":"ref-1"}},
             {"data":{"status":"Processing"}},{"data":{"status":"Active"}},{"id":"task-1"},
@@ -1876,6 +1876,7 @@ class ProductionTest(unittest.TestCase):
                 self.assertEqual(SeedanceAssetLibrary(services,root).prepare(references),refs)
                 self.assertEqual(services.submit_video("prompt",refs,13,"9:16"),"task-1")
             self.assertEqual(cos.return_value.put_object.call_count,2)
+            self.assertEqual(cos.return_value.put_object.call_args.kwargs["Bucket"],"media-assets")
             self.assertEqual(cos.return_value.head_object.call_count,3)
             self.assertEqual(cos.return_value.generate_presigned_url.call_count,5)
             paths=[call.args[0] for call in post.call_args_list]
@@ -1927,7 +1928,7 @@ class ProductionTest(unittest.TestCase):
                   patch.object(video_work,"VideoTake") as take):
                 library.return_value.prepare.side_effect=prepare
                 take.return_value.render.side_effect=render
-                manager=SimpleNamespace(root=directory,save=lambda _:None)
+                manager=SimpleNamespace(root=directory,save=lambda _:None,video_concurrency=lambda:5)
                 video_work.render_scope(manager,run,directory,[episode],SimpleNamespace(profile=profile))
                 self.assertEqual(plan.call_count,2)
                 self.assertEqual(take.return_value.render.call_count,3)
@@ -2201,50 +2202,51 @@ class ProductionTest(unittest.TestCase):
                 saved=c.put(url,json={**first["profile"],"ark_base":"https://example.test/v3"}).json()
                 self.assertFalse(saved["configured"]["ark"])
 
-    def test_video_concurrency_settings_and_shared_model_slots(self):
+    def test_global_video_concurrency_settings_and_shared_slots(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event,Lock
-        from video_studio.video_work import model_slot
+        from video_studio.projects import ProjectStore
+        from video_studio.video_work import video_slot
 
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
+            root=Path(tmp)
+            manager=Production(ProjectStore(root))
+            legacy=MediaProfile(seedance_20_model="old-model")
+            legacy.video_concurrency_limits[legacy.concurrency_key()]=3
+            with manager.store.connect() as conn:
+                conn.execute("DELETE FROM video_generation_settings")
+                conn.execute("INSERT INTO media_profile (id,document) VALUES (1,?)",(legacy.model_dump_json(),))
             with TestClient(create_app(),base_url="http://localhost") as client:
-                path="/api/production/services"
-                self.assertEqual(client.get(path).json()["video_concurrency"]["default"],5)
-                saved=client.patch(path,json={"seedance_20_model":"same","seedance_mini_model":"same",
-                    "video_concurrency_edit":{"family":"seedance-2.0","limit":3}}).raise_for_status().json()
-                limits=saved["video_concurrency"]["limits"]
-                self.assertEqual((limits["seedance-2.0"],limits["seedance-2.0-mini"],limits["wan3"]),(3,3,5))
-                self.assertEqual(client.patch(path,json={"video_concurrency_edit":{"family":"seedance-2.0","limit":0}}).status_code,422)
-            profiles=[MediaProfile(seedance_20_model="same"),MediaProfile(seedance_20_model="other")]
-            release,full,overflow,other=Event(),Event(),Event(),Event()
-            lock=Lock()
-            count=0
-            maximum=0
-            def task(profile):
-                nonlocal count,maximum
-                with model_slot(Path(tmp),profile,lambda:3):
-                    if profile is profiles[1]:
-                        other.set()
-                        return
-                    with lock:
-                        count+=1
-                        maximum=max(count,maximum)
-                        if count==3:full.set()
-                        if count>3:overflow.set()
-                    if not release.wait(8):raise RuntimeError("test video release timed out")
-                    with lock:
-                        count-=1
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                futures=[pool.submit(task,profiles[0]) for _ in range(4)]
-                futures.append(pool.submit(task,profiles[1]))
-                try:
-                    self.assertTrue(full.wait(4))
-                    self.assertTrue(other.wait(4))
-                    self.assertFalse(overflow.wait(.4))
-                finally:
-                    release.set()
-                for future in futures:future.result()
-            self.assertEqual(maximum,3)
+                path="/api/production/video-generation-settings"
+                self.assertEqual(client.get(path).json()["limit"],3)
+                self.assertEqual(client.put(path,json={"limit":0}).status_code,422)
+                services="/api/production/services"
+                saved=client.patch(services,json={"seedance_20_model":"new-model"}).raise_for_status().json()
+                self.assertEqual(set(saved["video_concurrency"]["limits"].values()),{3})
+
+                release,full,another=Event(),Event(),Event()
+                lock=Lock()
+                entered=[]
+                def task(model):
+                    with video_slot(root,manager.video_concurrency):
+                        with lock:
+                            entered.append(model)
+                            if len(entered)==3:full.set()
+                            if model=="another-model":another.set()
+                        if not release.wait(8):raise RuntimeError("test video release timed out")
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures=[pool.submit(task,"new-model") for _ in range(3)]
+                    try:
+                        self.assertTrue(full.wait(4))
+                        futures.append(pool.submit(task,"another-model"))
+                        self.assertFalse(another.wait(.4))
+                        self.assertEqual(client.put(path,json={"limit":4}).raise_for_status().json()["limit"],4)
+                        self.assertTrue(another.wait(4))
+                    finally:
+                        release.set()
+                    for future in futures:future.result()
+                self.assertEqual(Production(manager.store).video_concurrency(),4)
 
     def test_one_interrupted_manual_take_resumes_without_resubmitting_other_takes(self):
         from threading import Lock

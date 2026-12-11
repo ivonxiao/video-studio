@@ -200,7 +200,7 @@ def mount(router,path,manager,store):
                 error=native_av.reference_approval_error(run["board"]["images"],native_av.job_assets(run,ep,job))
                 storyboard.require(not error,error)
             profile=manager.profile(conn).for_production(run)
-            storyboard.require(manager.keys(conn).get(profile.video_service()) and profile.video_url() and profile.video_model(),"请先在制作模型中配置视频接口")
+            storyboard.require(manager.video_keys_for(conn,run,profile).get(profile.video_service()) and profile.video_url() and profile.video_model(),"请先在制作模型中配置视频接口")
             req=dict(episode=str(episode_id),start=start,id=str(uuid4()))
             req["profile"]=profile.video_snapshot()
             queue=run.setdefault("segment_queue",[])

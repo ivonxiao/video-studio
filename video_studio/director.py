@@ -227,7 +227,7 @@ def ask(config, instructions, context, pictures, schema):
         else:
             remote.append(path)
     if remote and config._video_urls is None:
-        raise ServiceFailure("视频识别需要配置腾讯云 COS，以生成原片的 HTTPS 地址。")
+        raise ServiceFailure("视频识别需要配置 S3 兼容对象存储，以生成原片的 HTTPS 地址。")
     with config._video_urls(remote) if remote else nullcontext({}) as uploaded:
         video_urls={**inline,**uploaded}
         def request(receipt,guidance):

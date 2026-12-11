@@ -1,5 +1,5 @@
 """One durable receipt per outbound model call."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
@@ -128,8 +128,8 @@ class Ledger:
                 return self.execute(conn,"DELETE FROM llm_calls WHERE project_id=?",(project_id,)).rowcount
             return conn.execute("DELETE FROM llm_calls").rowcount
 
-    def save_price(self, model_key, price):
-        with self.store.connect() as conn:
+    def save_price(self, model_key, price, *, connection=None):
+        with (nullcontext(connection) if connection is not None else self.store.connect()) as conn:
             if price is None:
                 self.execute(conn,"DELETE FROM media_model_pricing WHERE model_key=?",(model_key,))
             else:

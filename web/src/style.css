@@ -47,6 +47,12 @@ p { margin: 0; }
 .current { min-width: 0; border-left: 1px solid #e2e2e6; background: #f7f7f8; padding: 24px 34px; }
 .model-profile-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-bottom: 18px; }
 .model-profile-editor .ant-alert { margin: 0 0 16px; }
+.model-config-form { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 14px; align-items: start; padding: 4px; }
+.model-config-form > .provider-fields { margin: 0; min-inline-size: 0; }
+.model-config-form > .ant-alert { grid-column: 1 / -1; }
+@media (max-width: 680px) {
+  .model-config-form { grid-template-columns: minmax(0, 1fr); }
+}
 .model-routing-list { display: grid; gap: 14px; }
 .model-route { display: grid; gap: 7px; min-width: 0; border-top: 1px solid #dedee2; padding-top: 12px; }
 .model-route > label { font-size: 14px; font-weight: 600; }

@@ -1,4 +1,4 @@
-"""Prepare private COS images and character assets for the Seedance gateway."""
+"""Prepare private reference images and character assets for the Seedance gateway."""
 
 from dataclasses import dataclass
 import hashlib
@@ -13,8 +13,8 @@ import httpx
 
 from .llm_usage import check_run_active
 from .model_errors import safe_text
-from .object_storage import connect_cos, exclusive_upload
-from .render_services import ASSET_URI, COS_HOST, Rejected, https_reference, image_type
+from .object_storage import connect_storage, exclusive_upload, legacy_storage_host, storage_cache_name
+from .render_services import ASSET_URI, Rejected, https_reference, image_type
 
 
 @dataclass(frozen=True)
@@ -33,11 +33,14 @@ class SeedanceAssetLibrary:
         self.endpoint = f"{base.scheme}://{base.netloc}/v3"
         scope = hashlib.sha256(f"{self.endpoint}\n{self.key}".encode()).hexdigest()
         self.cache = cache_root / scope
-        storage_scope = hashlib.sha256(self.profile.cos_base.encode()).hexdigest()
-        self.storage_cache = cache_root / "cos" / storage_scope
+        legacy_host=legacy_storage_host(self.profile)
+        self.storage_cache=cache_root/"storage"/storage_cache_name(self.profile)
+        if legacy_host:
+            legacy_cache=cache_root/"cos"/hashlib.sha256(f"https://{legacy_host}".encode()).hexdigest()
+            if legacy_cache.is_dir():self.storage_cache=legacy_cache
         self.headers = services.headers(service)
-        self.cos = None
-        self.cos_lock = Lock()
+        self.storage = None
+        self.storage_lock = Lock()
 
     def _request(self, path, body, group_id=None):
         check_run_active()
@@ -85,38 +88,36 @@ class SeedanceAssetLibrary:
         return group_id
 
     def _signed_image(self, data, digest):
-        settings = COS_HOST.fullmatch(urlsplit(self.profile.cos_base).netloc)
-        secret = self.services.keys.get("cos")
-        if not settings or not self.profile.cos_secret_id.strip() or not secret:
-            raise Rejected("请在配置视频接口中补全腾讯云 COS 存储桶域名、SecretId 和 SecretKey，再生成本段")
+        secret = self.services.keys.get("storage")
+        if not self.profile.storage_ready(secret):
+            raise Rejected("请先配置对象存储的 Endpoint、桶名和访问密钥，再生成本段")
         from botocore.exceptions import BotoCoreError, ClientError
 
-        bucket, region = settings.group("bucket", "region")
         mime = image_type(data)
-        params = {"Bucket": bucket, "Key": f"video-studio/seedance/refs/{digest}.{mime.split('/')[1]}"}
+        params = {"Bucket": self.profile.storage_bucket, "Key": f"video-studio/seedance/refs/{digest}.{mime.split('/')[1]}"}
         try:
-            with self.cos_lock:
-                if self.cos is None:
-                    self.cos = connect_cos(region,self.profile.cos_secret_id,secret)
+            with self.storage_lock:
+                if self.storage is None:
+                    self.storage = connect_storage(self.profile,secret)
             self.storage_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
             with exclusive_upload(self.storage_cache / (digest+".lock")):
                 receipt=self.storage_cache / (digest+".json")
                 if not receipt.is_file():
                     # Existing jobs may have uploaded this exact object before upload receipts were introduced.
                     try:
-                        self.cos.head_object(**params)
+                        self.storage.head_object(**params)
                     except ClientError as exc:
                         status=exc.response.get("ResponseMetadata",{}).get("HTTPStatusCode")
                         if status not in {403,404}:
                             raise
-                        self.cos.put_object(**params, Body=data, ContentType=mime)
+                        self.storage.put_object(**params, Body=data, ContentType=mime)
                     self._write(receipt,{"key":params["Key"]})
-            return self.cos.generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
+            return self.storage.generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
         except ClientError as exc:
             detail = safe_text(exc.response.get("Error", {}).get("Code"), secret)
-            raise Rejected(f"参考图上传腾讯云 COS 失败（{detail or '存储接口拒绝'}）") from exc
+            raise Rejected(f"参考图上传到对象存储失败（{detail or '存储接口拒绝'}）") from exc
         except BotoCoreError as exc:
-            raise Rejected("参考图上传腾讯云 COS 失败，请检查存储连接") from exc
+            raise Rejected("参考图上传到对象存储失败，请检查存储连接") from exc
 
     def _reference_data(self, ref):
         if isinstance(ref, Path):

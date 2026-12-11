@@ -1,7 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import {Alert, Button, Dropdown, Empty, Form, Modal, Select, Space, Table, Tabs, Tag, message} from 'antd';
 import {DeleteOutlined, ReloadOutlined, SettingOutlined} from '@ant-design/icons';
-import {MediaPriceFields,priceFields,serializePrice} from './media-pricing.jsx';
+import {MediaPriceDraft,priceFields,serializePrice} from './media-pricing.jsx';
 import './usage.css';
 
 const kinds={image:'图片生成',video:'视频生成',speech:'原片转写（ASR）',text:'文本与视觉'};
@@ -33,10 +33,12 @@ function PricingDialog({request,onClose,onSaved}) {
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
   const [refresh,setRefresh]=useState(0);
+  const [clearPending,setClearPending]=useState(false);
   const model=models?.find(item=>item.key===selected);
 
   function select(item) {
     setSelected(item?.key||null);
+    setClearPending(false);
     form.resetFields();
     if(item)form.setFieldsValue(item.price||{currency:'CNY',mode:item.default_mode});
   }
@@ -68,7 +70,7 @@ function PricingDialog({request,onClose,onSaved}) {
   }
 
   return <Modal open title="模型计费设置" cancelText="关闭" okText={saving?'保存中…':'保存单价'}
-    onCancel={()=>{if(!saving)onClose();}} onOk={()=>form.submit()} confirmLoading={saving}
+    onCancel={()=>{if(!saving)onClose();}} onOk={()=>clearPending?save(null):form.submit()} confirmLoading={saving}
     okButtonProps={{disabled:!model}} cancelButtonProps={{disabled:saving}}>
     <p>按模型提供常用计费单位，单价以实际使用的服务为准。文本与视觉单价在模型配置中设置。</p>
     {error&&<Alert type="error" showIcon title={error}
@@ -80,8 +82,9 @@ function PricingDialog({request,onClose,onSaved}) {
       </Form.Item>
       {model&&<>
         <p className="cost-endpoint">{model.endpoint}</p>
-        <MediaPriceFields model={model}/>
-        {model.price&&<Button type="link" onClick={()=>save(null)}>清空这套单价</Button>}
+        <MediaPriceDraft model={model} canClear={!!model.price} clearPending={clearPending} onClear={pending=>{
+          setClearPending(pending);setError('');
+        }}/>
       </>}
       {models&&!models.length&&<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请先配置图片、视频或转写模型"/>}
     </Form>

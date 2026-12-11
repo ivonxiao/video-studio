@@ -1,27 +1,65 @@
-import React,{useState} from 'react';
-import {Alert,AutoComplete,Form,Input,Modal,Select} from 'antd';
+import React,{useEffect,useState} from 'react';
+import {Alert,AutoComplete,Button,Form,Input,Select,Spin} from 'antd';
+import ModelConfigDialog from './model-config-dialog.jsx';
+import {MediaPriceDraft,priceFields,serializePrice} from './media-pricing.jsx';
 
 const kindLabels={image:'图片',video:'视频',speech:'ASR'};
 const imageProviders=[{value:'seedream',label:'Seedream'},{value:'gpt-image',label:'GPT Image'}];
 const videoProtocols={wan:'百炼 Wan',minimax:'MiniMax',ark:'方舟兼容'};
 const required=message=>[{required:true,whitespace:true,message}];
+const emptyRates=Object.fromEntries(Object.values(priceFields).flat().map(([key])=>[key,null]));
 
 export default function MediaPresetDialog({request,kind,editor,models,videoFamily,provider,current,onSaved,onClose}){
   const [form]=Form.useForm();
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
+  const [priceError,setPriceError]=useState('');
+  const [priceEdited,setPriceEdited]=useState(false);
+  const [clearPending,setClearPending]=useState(false);
+  const [retry,setRetry]=useState(0);
   const preset=editor.preset;
   const capture=editor.mode==='capture';
+  const savedModel=capture?current:preset?.cost_model;
+  const [price,setPrice]=useState(savedModel?undefined:null);
   const settings=preset?.settings;
   const initialFamily=settings?.video_family||videoFamily;
-  const watchedFamily=Form.useWatch('family',form);
-  const video=models.find(model=>model.value===(watchedFamily||initialFamily));
+  const draft=Form.useWatch(values=>({family:values.family,image_provider:values.image_provider,
+    model:values.model,base_url:values.base_url}),form);
+  const video=models.find(model=>model.value===(draft?.family||initialFamily));
   const route=video?.connection;
-  const initial={name:preset?.name,family:initialFamily,image_provider:settings?.image_provider||provider||'seedream',
+  const initialProvider=settings?.image_provider||provider||'seedream';
+  const initialBase=settings?.speech_base||savedModel?.endpoint;
+  const initial={name:preset?.name,family:initialFamily,image_provider:initialProvider,
     video_protocol:settings?.[route+'_protocol']||(route==='video'?'ark':route),
-    base_url:preset?.cost_model.endpoint,model:preset?.cost_model.model};
+    base_url:initialBase,model:savedModel?.model};
+  const defaultMode=capture?current.default_mode:kind==='image'?(draft?.image_provider||initialProvider)==='gpt-image'?'image_tokens':'image':
+    kind==='video'?video?.value.startsWith('seedance-')?'tokens':'second':
+    /^gpt-4o-(mini-)?transcribe/.test((draft?.model||initial.model||'').toLowerCase())?'io_tokens':'second';
+  const sameModel=capture||preset&&(!draft||draft.model?.trim()===initial.model&&
+    draft.base_url?.trim().replace(/\/+$/,'')===initial.base_url&&
+    (kind!=='video'||draft.family===initialFamily)&&(kind!=='image'||draft.image_provider===initialProvider));
   const protocols=route==='video'?['ark']:route?[route,'ark']:[];
   const title=(capture?'保存当前':preset?'编辑':'新增')+kindLabels[kind]+'配置';
+
+  useEffect(()=>{
+    if(!savedModel)return;
+    let active=true;
+    setPriceError('');
+    request('/api/costs/pricing').then(rows=>{
+      if(active)setPrice(rows.find(row=>row.key===savedModel.key)?.price??null);
+    }).catch(e=>{if(active)setPriceError(e.message);});
+    return ()=>{active=false;};
+  },[request,savedModel,retry]);
+
+  useEffect(()=>{
+    if(!priceEdited)form.setFieldsValue({...emptyRates,mode:defaultMode,currency:'CNY',...(sameModel?price:null)});
+  },[form,priceEdited,defaultMode,sameModel,price]);
+
+  function change(values){
+    const fields=Object.keys(values);
+    if(fields.some(key=>key==='mode'||key==='currency'||Object.hasOwn(emptyRates,key)))setPriceEdited(true);
+    if(fields.some(key=>['family','image_provider','model','base_url'].includes(key)))setClearPending(false);
+  }
 
   async function save(values){
     setBusy(true);setError('');
@@ -34,16 +72,19 @@ export default function MediaPresetDialog({request,kind,editor,models,videoFamil
           image_provider:kind==='image'?values.image_provider:undefined,
           video_protocol:kind==='video'?values.video_protocol:undefined};
       }
+      if(clearPending&&sameModel){
+        edit.clear_price=true;
+        edit.expected_model_key=savedModel.key;
+      }else if(priceEdited&&(priceFields[values.mode]||[]).some(([key])=>values[key]!=null))edit.price=serializePrice(values);
       onSaved(await request('/api/production/media-presets','PUT',edit));
     }catch(e){setError(e.message);}
     finally{setBusy(false);}
   }
 
-  return <Modal open title={title} confirmLoading={busy} okText="保存到配置列表" cancelText="取消"
-    closable={!busy} mask={{closable:!busy}} keyboard={!busy} cancelButtonProps={{disabled:busy}}
-    onCancel={onClose} onOk={()=>form.submit()}>
-    <p className="model-hint">{capture?current.model+' · '+current.endpoint:'保存后可在配置列表中设置单价或应用。'}</p>
-    <Form form={form} layout="vertical" initialValues={initial} disabled={busy} onFinish={save} requiredMark={false}>
+  return <ModelConfigDialog title={title} form={form} initialValues={initial} onSave={save} onChange={change} onClose={onClose}
+    busy={busy?'save':null} error={error} loading={price===undefined}>
+    <fieldset className="provider-fields"><legend>模型连接</legend>
+      {capture&&<p className="model-hint">{current.model} · {current.endpoint}</p>}
       <Form.Item name="name" label="配置名称" rules={required('请输入配置名称')}><Input maxLength={60}/></Form.Item>
       {!capture&&<>
         {kind==='image'&&<Form.Item name="image_provider" label="接口类型" rules={[{required:true}]}>
@@ -67,7 +108,11 @@ export default function MediaPresetDialog({request,kind,editor,models,videoFamil
           <Input.Password autoComplete="new-password" placeholder={preset?.configured?'同一接口留空可沿用已保存的密钥':undefined}/>
         </Form.Item>
       </>}
-      {error&&<Alert type="error" showIcon title={error}/>}
-    </Form>
-  </Modal>;
+    </fieldset>
+    <fieldset className="provider-fields"><legend>计费单价（选填）</legend>
+      {priceError?<Alert type="error" showIcon title={priceError} action={<Button onClick={()=>setRetry(n=>n+1)}>重试</Button>}/>:
+        price===undefined?<Spin/>:<MediaPriceDraft model={{kind,default_mode:defaultMode}} optional
+          canClear={!!price&&sameModel} clearPending={clearPending&&sameModel} onClear={setClearPending} saveLabel="保存配置"/>}
+    </fieldset>
+  </ModelConfigDialog>;
 }

@@ -117,8 +117,7 @@ def create_app():
             model=next((model for model in manager.media_cost_models(conn) if model["key"]==edit.model_key),None)
         if not model:
             raise HTTPException(409,"模型配置已变更，请刷新后重试")
-        if edit.price and (edit.price.mode in {"image","image_tokens"} and model["kind"]!="image"
-                           or edit.price.mode=="second" and model["kind"]=="image"):
+        if edit.price and not edit.price.supports(model["kind"]):
             raise HTTPException(422,"当前模型不支持这个计费单位")
         manager.settings().ledger.save_price(edit.model_key,edit.price)
         return cost_pricing()

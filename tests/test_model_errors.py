@@ -87,12 +87,12 @@ class ModelDiagnosticsTest(TestCase):
                 client.patch(path,json={'gpt_image_model':'img','openai_key':'one','image_provider':'gpt-image'}).raise_for_status()
                 client.patch(path,json={'speech_model':'asr','speech_key':'two'}).raise_for_status()
                 info=client.patch(path,json={'seedance_20_model':'movie','ark_key':'three'}).raise_for_status().json()
-                self.assertEqual(info['configured'],{'ark':True,'openai':True,'speech':True,'video':False,'wan':False,'minimax':False,'cos':False})
+                self.assertEqual(info['configured'],{'ark':True,'openai':True,'speech':True,'video':False,'wan':False,'minimax':False,'storage':False})
                 self.assertEqual(info['profile']['speech_model'],'asr')
                 self.assertEqual(info['profile']['gpt_image_model'],'img')
                 self.assertEqual(info['profile']['image_provider'],'gpt-image')
                 info=client.patch(path,json={'openai_base':'https://other.invalid/v1'}).raise_for_status().json()
-                self.assertEqual(info['configured'],{'ark':True,'openai':False,'speech':True,'video':False,'wan':False,'minimax':False,'cos':False})
+                self.assertEqual(info['configured'],{'ark':True,'openai':False,'speech':True,'video':False,'wan':False,'minimax':False,'storage':False})
                 video_url="https://video-relay.example/v2"
                 info=client.patch(path,json={"minimax_base":video_url,"minimax_key":"another-key",
                     "minimax_model":"private-h3","video_family":"minimax-h3"}).raise_for_status().json()
@@ -106,8 +106,15 @@ class ModelDiagnosticsTest(TestCase):
                 self.assertTrue(info["configured"]["ark"])
                 info=client.patch(path,json={"cos_base":"https://assets-123.cos.ap-shanghai.myqcloud.com",
                     "cos_secret_id":"storage-id","cos_key":"cos-secret-value"}).raise_for_status().json()
-                self.assertTrue(info["configured"]["cos"])
+                self.assertTrue(info["configured"]["storage"])
                 self.assertNotIn("cos-secret-value",str(info))
+                self.assertEqual(info["profile"]["storage_addressing_style"],"virtual")
                 info=client.patch(path,json={"cos_secret_id":"other-storage-id"}).raise_for_status().json()
-                self.assertFalse(info["configured"]["cos"])
+                self.assertFalse(info["configured"]["storage"])
+                self.assertEqual(info["profile"]["storage_addressing_style"],"virtual")
+                self.assertEqual(info["profile"]["storage_region"],"ap-shanghai")
+                info=client.patch(path,json={"storage_base":"https://s3.example.com","storage_key":"new-storage-secret"}).raise_for_status().json()
+                self.assertTrue(info["configured"]["storage"])
+                self.assertEqual(info["profile"]["storage_addressing_style"],"auto")
+                self.assertEqual(info["profile"]["storage_region"],"")
 

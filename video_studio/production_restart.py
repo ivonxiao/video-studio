@@ -29,7 +29,7 @@ def clear_storyboards(run):
                 "segment_return_state", "segment_changed", "video_preparing_references", "model_failure"):
         run.pop(key, None)
     for ep in run["episodes"]:
-        for key in ("jobs", "segment_versions", "prompt_edits", "prompt_timebases",
+        for key in ("jobs", "video_plans", "segment_versions", "prompt_edits", "prompt_timebases",
                     "shot_reference_edits", "generation", "assemble_again"):
             ep.pop(key, None)
         ep["stage"] = "prepared" if ep.get("clips") else "queued"

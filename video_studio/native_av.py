@@ -16,6 +16,7 @@ from .render_services import Rejected, ServiceFailure, VIDEO_LIMITS
 
 STORYBOARD_FORMAT = 3
 VIDEO_PROMPT_FORMAT = 25
+SHORT_DRAFT_MERGE_SECONDS = 5
 LOCALIZATION_PREFIX = "项目本地化要求 · "
 SOURCE_BACKGROUND_PREFIX = "原作剧情背景"
 LEGACY_SUBTITLE_RULE = "成片要求：全片禁止输出任何语言的字幕，包括对白字幕、旁白字幕、翻译字幕和音效字幕。台词仅通过声音呈现；参考画面已有的字幕也须去除。保留剧情需要的招牌、信件、手机屏幕等场景内文字。"
@@ -235,6 +236,11 @@ def localize_prepared_dialogue(manager,run,directory,config,ask,*,gateway=False)
     return changed
 
 
+def conflicting_looks(left,right,parents):
+    looks={parents[key]:key for key in left if parents.get(key)}
+    return any(parents.get(key) in looks and looks[parents[key]]!=key for key in right)
+
+
 def plan_jobs(ep,family,assets):
     low,high,limit=VIDEO_LIMITS[family]
     ceiling=high*media.FPS
@@ -264,8 +270,7 @@ def plan_jobs(ep,family,assets):
 
             while start<end:
                 existing=set(atom["asset_ids"]) if atom else set()
-                existing_looks={parents[k]:k for k in existing if parents.get(k)}
-                conflict=any(parents.get(k) in existing_looks and existing_looks[parents[k]]!=k for k in ids)
+                conflict=conflicting_looks(existing,ids,parents)
                 cutoff=span.get("hard_cut") and start==span["start"] and existing&characters and ids&characters
                 cast_changes=cutoff and not (existing&ids&characters) and atom["frames"]>=low*media.FPS and not in_speech(start)
                 if atom and (conflict or cast_changes or len(existing|ids)>limit or atom["frames"]==ceiling or
@@ -289,7 +294,7 @@ def plan_jobs(ep,family,assets):
     return jobs
 
 
-def refresh_jobs(run,episode_ids=None):
+def refresh_jobs(run,episode_ids=None,*,preserve_plans=False):
     from .visual_inventory import bind_looks
     appearances={}
     for o in run["agent"].get("appearances",[]):
@@ -323,6 +328,64 @@ def refresh_jobs(run,episode_ids=None):
                     span["asset_ids"]=list(dict.fromkeys(bound))
                 c["asset_ids"]=list(dict.fromkeys(key for span in c["look_spans"] for key in span["asset_ids"]))
         ep["jobs"]=plan_jobs(ep,run["video_family"],assets)
+        if not preserve_plans:
+            ep.pop("video_plans",None)
+
+
+def switch_storyboard_family(run,family):
+    previous=run["video_family"]
+    fields=("start","frames","duration","shots","asset_ids","dialogue_timing")
+    restored=set()
+    fresh=set()
+    for ep in run["episodes"]:
+        plans=ep.setdefault("video_plans",{})
+        if ep.get("jobs"):
+            plans[previous]=[{key:job[key] for key in fields if key in job} for job in ep["jobs"]]
+        if family in plans:
+            ep["jobs"]=plans.pop(family)
+            restored.add(ep["id"])
+        else:
+            fresh.add(ep["id"])
+    run["video_family"]=family
+    if fresh:
+        refresh_jobs(run,fresh,preserve_plans=True)
+        for ep in run["episodes"]:
+            if ep["id"] in fresh:
+                restore_legacy_video_segments(ep,family)
+    return restored
+
+
+def restore_legacy_video_segments(ep,family):
+    """Use archived source ranges when this model was used before its plan was saved."""
+    jobs=ep["jobs"]
+    if not jobs:
+        return
+    low,high,_=VIDEO_LIMITS[family]
+    left,right=jobs[0]["start"],jobs[-1]["start"]+jobs[-1]["frames"]
+    ranges=[]
+    for slot,takes in ep.get("segment_versions",{}).items():
+        parts=slot.split("/")
+        if takes.get("items") and len(parts)==4 and parts[0]==family and all(value.isdecimal() for value in parts[1:]):
+            start,frames,duration=map(int,parts[1:])
+            if frames and left<=start<start+frames<=right and low<=duration<=high:
+                ranges.append((start,start+frames,duration))
+    ranges.sort()
+    if not ranges or any(end>start for (_,end,_),(start,_,_) in zip(ranges,ranges[1:])):
+        return
+    plan=[]
+    for start,end,duration in [*ranges,(right,right,0)]:
+        for source in jobs:
+            a,b=max(source["start"],left),min(source["start"]+source["frames"],start)
+            if a<b:
+                gap=draft_job_range(ep,source,a,b)
+                gap["duration"]=max(low,math.ceil(gap["frames"]/media.FPS))
+                plan.append(gap)
+        if start<end:
+            overlaps=[job for job in jobs if job["start"]<end and start<job["start"]+job["frames"]]
+            source={key:list(dict.fromkeys(value for job in overlaps for value in job[key])) for key in ("shots","asset_ids")}
+            plan.append(dict(draft_job_range(ep,source,start,end),duration=duration))
+        left=end
+    ep["jobs"]=plan
 
 
 
@@ -1001,55 +1064,124 @@ def dialogue_cut(job,cues,locale):
     return min(splits)[1] if splits else None
 
 
-def split_draft_job(ep,job,cut):
-    jobs=[]
-    for start,end in ((job["start"],cut),(cut,job["start"]+job["frames"])):
-        shots=[n for n in job["shots"] if ep["clips"][n]["start"]<end
-               and ep["clips"][n]["start"]+ep["clips"][n]["frames"]>start]
-        section=dict(start=start,frames=end-start,shots=shots,asset_ids=job["asset_ids"])
-        used={key for n in shots for key in shot_asset_ids(ep["clips"][n],section)}
-        section["asset_ids"]=[key for key in job["asset_ids"] if key in used]
-        jobs.append(section)
-    return jobs
+def draft_job_range(ep,job,start,end):
+    shots=[n for n in job["shots"] if ep["clips"][n]["start"]<end
+           and ep["clips"][n]["start"]+ep["clips"][n]["frames"]>start]
+    section=dict(start=start,frames=end-start,shots=shots,asset_ids=job["asset_ids"])
+    used={key for n in shots for key in shot_asset_ids(ep["clips"][n],section)}
+    section["asset_ids"]=[key for key in job["asset_ids"] if key in used]
+    return section
 
 
-def plan_draft_dialogue(run,ep):
+def merge_short_drafts(run,ep,low,high,limit):
+    """Keep short source cuts inside a neighboring request when the shot references fit."""
+    parents={item["candidate"]:item.get("parent") for item in run["agent"]["assets"]}
+    jobs=ep["jobs"]
+    locale=run["locale"]
+    index=0
+    merged_any=False
+    while index<len(jobs):
+        if jobs[index]["duration"]>SHORT_DRAFT_MERGE_SECONDS:
+            index+=1
+            continue
+        candidates=[]
+        for first in (index-1,index):
+            if first<0 or first+1>=len(jobs):
+                continue
+            left,right=jobs[first:first+2]
+            if left["start"]+left["frames"]!=right["start"]:
+                continue
+            assets=list(dict.fromkeys(left["asset_ids"]+right["asset_ids"]))
+            frames=left["frames"]+right["frames"]
+            if len(assets)>limit or frames>high*media.FPS:
+                continue
+            shared=set(left["shots"])&set(right["shots"])
+            if any(conflicting_looks(shot_asset_ids(ep["clips"][n],left),shot_asset_ids(ep["clips"][n],right),parents)
+                   for n in shared):
+                continue
+            merged=dict(start=left["start"],frames=frames,shots=list(dict.fromkeys(left["shots"]+right["shots"])),asset_ids=assets)
+            proposed=jobs[:first]+[merged]+jobs[first+2:]
+            cues=dialogue_by_job({**ep,"jobs":proposed})[first]
+            duration=max(low,math.ceil(max(frames/media.FPS,dialogue_timing.required_seconds(cues,locale))))
+            separate=left["duration"]+right["duration"]
+            if duration<=min(high,separate):
+                merged["duration"]=duration
+                candidates.append((duration-separate,duration,first,merged))
+        if not candidates:
+            index+=1
+            continue
+        _,_,first,merged=min(candidates,key=lambda item:item[:3])
+        jobs[first:first+2]=[merged]
+        merged_any=True
+        index=max(0,first-1)
+    return merged_any
+
+
+def plan_draft_dialogue(run,ep,*,refresh_existing=False):
     """Fit unsent automatic drafts before storing their prompts and time ranges."""
     family=run["video_family"]
-    if (any(job.get("done") or job.get("task") or job.get("submitting") for job in ep["jobs"])
-            or any(group.get("items") for group in ep.get("segment_versions",{}).values())
-            or any(key.startswith(family+"/") for field in ("prompt_edits","shot_reference_edits")
-                   for key in ep.get(field,{}))):
-        return
-    low,high,_=VIDEO_LIMITS[family]
+    saved_slots={slot for slot,takes in ep.get("segment_versions",{}).items() if takes.get("items")}
+    saved_slots.update(slot for field in ("prompt_edits","shot_reference_edits") for slot in ep.get(field,{}))
+    saved_durations={}
+    for slot in saved_slots:
+        segment,_,duration=slot.rpartition("/")
+        if segment.startswith(family+"/") and duration.isdecimal():
+            saved_durations.setdefault(segment,set()).add(int(duration))
+    submitted={job["start"] for job in ep["jobs"] if any(job.get(field) for field in ("done","task","submitting"))}
+    # Keep existing segment indexes stable once this model has work referencing them.
+    draft_only=not (submitted or saved_durations)
+    can_split=draft_only and not refresh_existing
+    low,high,limit=VIDEO_LIMITS[family]
     locale=run["locale"]
+    changed=set()
     while True:
         for index,(job,cues) in enumerate(zip(ep["jobs"],dialogue_by_job(ep))):
+            if job["start"] in submitted or refresh_existing and not cues:
+                continue
+            segment=f"{family}/{job['start']}/{job['frames']}"
+            saved=saved_durations.get(segment,())
+            if saved and (job.get("prompt") or job.get("duration") in saved):
+                continue
             required=dialogue_timing.required_seconds(cues,locale)
-            if required>high and (cut:=dialogue_cut(job,cues,locale)) is not None:
-                ep["jobs"][index:index+1]=split_draft_job(ep,job,cut)
+            if can_split and required>high and (cut:=dialogue_cut(job,cues,locale)) is not None:
+                ep["jobs"][index:index+1]=[draft_job_range(ep,job,job["start"],cut),
+                    draft_job_range(ep,job,cut,job["start"]+job["frames"])]
                 break
             source_seconds=job["frames"]/media.FPS
-            job["duration"]=max(low,min(high,math.ceil(max(source_seconds,required))))
-            job["dialogue_timing"]=bool(cues)
+            duration=max(low,min(high,math.ceil(max(source_seconds,required))))
+            if saved and not job.get("prompt"):
+                # Reuse this model's saved slot when switching back to the same source segment.
+                job["duration"]=min(saved,key=lambda seconds:(abs(seconds-duration),seconds))
+                continue
+            if refresh_existing:
+                duration=max(duration,job["duration"])
+            if duration!=job.get("duration") or bool(cues)!=bool(job.get("dialogue_timing")):
+                job.update(duration=duration,dialogue_timing=bool(cues))
+                changed.add(job["start"])
         else:
-            return
+            if draft_only and run.get("agent") and merge_short_drafts(run,ep,low,high,limit):
+                changed={job["start"] for job in ep["jobs"]}
+                continue
+            return changed
 
 
-def prepare_episode_prompts(run,ep,directory,*,gateway=False):
+def prepare_episode_prompts(run,ep,directory,*,gateway=False,refresh_durations=False,preserve_timing=False):
     if not ep.get("jobs"):
         raise ServiceFailure("当前分集缺少可审阅的分镜")
-    plan_draft_dialogue(run,ep)
+    changed=set() if preserve_timing else plan_draft_dialogue(run,ep,refresh_existing=refresh_durations)
     for i,(job,cues) in enumerate(zip(ep["jobs"],dialogue_by_job(ep))):
+        if refresh_durations and job["start"] not in changed:
+            continue
         slot=prompt_slot(run["video_family"],job)
         job["real_time"]=slot not in ep.get("prompt_edits",{}) or ep.get("prompt_timebases",{}).get(slot)=="realtime"
         job["prompt"],_=job_request(run,ep,directory/ep["id"],job,i,cues,preview=True,gateway=gateway)
         job["prompt_format"]=VIDEO_PROMPT_FORMAT
+    return bool(changed)
 
 
-def prepare_storyboard(run,directory,*,gateway=False):
+def prepare_storyboard(run,directory,*,gateway=False,restored_plans=()):
     for ep in run["episodes"]:
-        prepare_episode_prompts(run,ep,directory,gateway=gateway)
+        prepare_episode_prompts(run,ep,directory,gateway=gateway,preserve_timing=ep["id"] in restored_plans)
     run.update(state="storyboard_review",storyboard_format=STORYBOARD_FORMAT,missing=[],
                note="台词与分镜提示词已就绪，请审阅后确认是否生成视频。")
     run["board"]["revision"]+=1

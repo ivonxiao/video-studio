@@ -1,13 +1,12 @@
 import React,{useEffect,useState} from 'react';
 import {Alert,AutoComplete,Button,Form,Input,Select,Spin} from 'antd';
 import ModelConfigDialog from './model-config-dialog.jsx';
-import {MediaPriceDraft,priceFields,serializePrice} from './media-pricing.jsx';
+import {MediaPriceDraft,emptyPriceRates,hasPriceRates,priceDraft,serializePrice} from './media-pricing.jsx';
 
 const kindLabels={image:'图片',video:'视频',speech:'ASR'};
 const imageProtocols=[{value:'seedream',label:'方舟兼容图片接口'},{value:'gpt-image',label:'OpenAI 兼容图片接口'}];
 const videoProtocols={wan:'百炼 Wan',minimax:'MiniMax',ark:'方舟兼容',openrouter:'OpenRouter 兼容视频'};
 const required=message=>[{required:true,whitespace:true,message}];
-const emptyRates=Object.fromEntries(Object.values(priceFields).flat().map(([key])=>[key,null]));
 
 export default function MediaPresetDialog({request,kind,preset,models,videoFamily,provider,onSaved,onClose}){
   const [form]=Form.useForm();
@@ -53,12 +52,12 @@ export default function MediaPresetDialog({request,kind,preset,models,videoFamil
   },[request,savedModel,retry]);
 
   useEffect(()=>{
-    if(!priceEdited)form.setFieldsValue({...emptyRates,mode:defaultMode,currency:'CNY',...(sameModel?price:null)});
+    if(!priceEdited)form.setFieldsValue(priceDraft(sameModel?price:null,defaultMode));
   },[form,priceEdited,defaultMode,sameModel,price]);
 
   function change(values){
     const fields=Object.keys(values);
-    if(fields.some(key=>key==='mode'||key==='currency'||Object.hasOwn(emptyRates,key)))setPriceEdited(true);
+    if(fields.some(key=>key==='mode'||key==='currency'||Object.hasOwn(emptyPriceRates,key)))setPriceEdited(true);
     if(fields.some(key=>['family','image_provider','model','base_url'].includes(key)))setClearPending(false);
   }
 
@@ -72,7 +71,7 @@ export default function MediaPresetDialog({request,kind,preset,models,videoFamil
       if(clearPending&&sameModel){
         edit.clear_price=true;
         edit.expected_model_key=savedModel.key;
-      }else if(priceEdited&&(priceFields[values.mode]||[]).some(([key])=>values[key]!=null))edit.price=serializePrice(values);
+      }else if(priceEdited&&hasPriceRates(values,kind))edit.price=serializePrice(values,kind);
       onSaved(await request('/api/production/media-presets','PUT',edit));
     }catch(e){setError(e.message);}
     finally{setBusy(false);}

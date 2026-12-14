@@ -2,7 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from math import isfinite
 from time import monotonic
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
@@ -13,6 +13,8 @@ from .domain import StrictModel
 MediaKind = Literal["image", "video", "speech"]
 CostKind = Literal["image", "video", "speech", "text"]
 PricingMode = Literal["image", "second", "tokens", "io_tokens", "image_tokens"]
+PricingResolution = Literal["480p", "720p", "1080p"]
+ResolutionRate = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 def seedance_output_token_usage(usage):
@@ -26,6 +28,7 @@ class MediaPrice(StrictModel):
     mode: PricingMode
     currency: str = Field(default="CNY", pattern=r"^[A-Z]{3}$")
     unit_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    resolution_rates: dict[PricingResolution, ResolutionRate] | None = None
     input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cached_input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     image_input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -33,10 +36,12 @@ class MediaPrice(StrictModel):
 
     @model_validator(mode="after")
     def required_rates(self):
+        if self.resolution_rates is not None and self.mode!="second":
+            raise ValueError("分辨率单价适用于按时长计费")
         fields = {
             "io_tokens": (self.input_rate, self.output_rate),
             "image_tokens": (self.input_rate, self.image_input_rate, self.output_rate),
-        }.get(self.mode, (self.unit_rate,))
+        }.get(self.mode, () if self.resolution_rates else (self.unit_rate,))
         if any(rate is None for rate in fields):
             raise ValueError("请填写此计费方式的全部单价")
         if self.cached_input_rate is not None and self.mode!="io_tokens":
@@ -44,9 +49,14 @@ class MediaPrice(StrictModel):
         return self
 
     def supports(self, kind: MediaKind):
+        if self.resolution_rates is not None:
+            return kind=="video"
         if self.mode in {"image", "image_tokens"}:
             return kind=="image"
         return self.mode!="second" or kind!="image"
+
+    def second_rate(self, resolution):
+        return (self.resolution_rates or {}).get((resolution or "").lower(), self.unit_rate)
 
     def cost(self, usage):
         if self.mode=="io_tokens":
@@ -60,12 +70,12 @@ class MediaPrice(StrictModel):
                                      self.input_rate,self.cached_input_rate,self.output_rate)
         fields = {
             "image": (("quantity", self.unit_rate),),
-            "second": (("media_seconds", self.unit_rate),),
+            "second": (("media_seconds", self.second_rate(usage.get("variant"))),),
             "tokens": (("total_tokens", self.unit_rate),),
             "image_tokens": (("input_text_tokens", self.input_rate), ("input_image_tokens", self.image_input_rate),
                              ("output_tokens", self.output_rate)),
         }[self.mode]
-        if all(usage.get(name) is not None or rate == 0 for name, rate in fields):
+        if all(rate is not None and (usage.get(name) is not None or rate == 0) for name, rate in fields):
             units = sum((usage.get(name) or 0) * rate for name, rate in fields)
             return units / 1_000_000 if self.mode.endswith("tokens") else units
 

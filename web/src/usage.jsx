@@ -1,7 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import {Alert, Button, Dropdown, Empty, Form, Modal, Select, Space, Table, Tabs, Tag, message} from 'antd';
 import {DeleteOutlined, ReloadOutlined, SettingOutlined} from '@ant-design/icons';
-import {MediaPriceDraft,priceFields,serializePrice} from './media-pricing.jsx';
+import {MediaPriceDraft,callPriceFields,priceDraft,serializePrice} from './media-pricing.jsx';
 import './usage.css';
 
 const kinds={image:'图片生成',video:'视频生成',speech:'原片转写（ASR）',text:'文本与视觉'};
@@ -40,7 +40,7 @@ function PricingDialog({request,onClose,onSaved}) {
     setSelected(item?.key||null);
     setClearPending(false);
     form.resetFields();
-    if(item)form.setFieldsValue(item.price||{currency:'CNY',mode:item.default_mode});
+    if(item)form.setFieldsValue(priceDraft(item.price,item.default_mode));
   }
 
   useEffect(()=>{
@@ -56,7 +56,7 @@ function PricingDialog({request,onClose,onSaved}) {
     if(!model||saving)return;
     setSaving(true);
     setError('');
-    const price=serializePrice(values);
+    const price=serializePrice(values,model.kind);
     try {
       const next=await request('/api/costs/pricing','PUT',{model_key:model.key,price});
       setModels(next);
@@ -110,7 +110,7 @@ function CallDetail({row}) {
       {row.reasoning_tokens!=null&&' · 推理 '+amount(row.reasoning_tokens)+' tokens'}</p>}
     {row.cached_tokens!=null&&<p>缓存命中输入 {amount(row.cached_tokens)} tokens
       {row.input_tokens>=row.cached_tokens&&row.input_tokens!=null&&' · 未命中输入 '+amount(row.input_tokens-row.cached_tokens)+' tokens'}</p>}
-    {price&&<p>{rateLabel} {price.currency} · {priceFields[price.mode].map(([key,label])=>label+' '+amount(price[key])).join(' · ')}</p>}
+    {price&&<p>{rateLabel} {price.currency} · {callPriceFields(price,row.variant).map(([label,rate])=>label+' '+amount(rate)).join(' · ')}</p>}
     {row.output_token_billing&&<p>Seedance 按回执中的输出 Token 和配置的输出单价估算。</p>}
     {price?.mode==='io_tokens'&&price.cached_input_rate!=null&&row.input_tokens>0&&row.cached_tokens==null&&row.cost!=null&&
       <p>接口未返回缓存用量，全部输入按普通输入单价估算。</p>}

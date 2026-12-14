@@ -101,6 +101,12 @@ def can_edit_segment(run,job):
             and not job.get("submitting") and (not job.get("task") or job.get("done")))
 
 
+def can_recover_video_model(run):
+    return (run.get("pipeline")=="native_av" and run["state"]=="needs_services"
+            and "video" in run.get("missing",[]) and run["board"].get("released")
+            and not video_work.manual(run) and not run.get("segment_queue"))
+
+
 def can_localize_character_names(run):
     cast=character_names.roles(run)
     names=run.get("character_names",{})
@@ -206,6 +212,11 @@ class Production:
             conn.execute("DELETE FROM media_keys WHERE service='cos'")
             if not conn.execute("SELECT 1 FROM video_generation_settings WHERE id=1").fetchone():
                 self.write_video_concurrency(conn,self.profile(conn).legacy_concurrency_limit())
+            legacy_video_defaults={row["slot"]:row["preset_id"] for row in conn.execute("""SELECT a.slot,a.preset_id
+                FROM media_preset_activations a JOIN media_presets p ON p.id=a.preset_id
+                WHERE p.kind='video' AND p.cipher IS NOT NULL AND a.slot=json_extract(p.document,'$.video_family')""")}
+            if default_preset:=legacy_video_defaults.get(self.profile(conn).video_family):
+                conn.execute("INSERT OR IGNORE INTO media_preset_activations VALUES ('video',?)",(default_preset,))
             for row in conn.execute("SELECT document FROM productions").fetchall():
                 run=json.loads(row[0])
                 if run.get("pipeline"):
@@ -213,11 +224,26 @@ class Production:
                     board=run.get("board") or {}
                     if run["pipeline"]=="native_av":
                         migrated=False
+                        if not run.get("video_configuration") and (preset_id:=legacy_video_defaults.get(run["video_family"])):
+                            run["video_configuration"]=dict(id=preset_id)
+                            migrated=True
                         prompts_updated=False
                         can_rewrite=board.get("released") and production_restart.idle(run) and "assets" in agent
+                        refresh_drafts=(can_rewrite and run["state"]=="storyboard_review" and not run.get("video_confirmed")
+                            and not video_work.manual(run) and not run.get("segment_queue")
+                            and run.get("storyboard_format")==native_av.STORYBOARD_FORMAT)
                         gateway=can_rewrite and self.video_profile_for(conn,run).uses_seedance_asset_library()
                         for ep in run["episodes"]:
                             folder=self.root/run["id"]/ep["id"]
+                            if refresh_drafts and ep["stage"]!="completed" and ep.get("jobs"):
+                                draft={**ep,"jobs":[job.copy() for job in ep["jobs"]]}
+                                try:
+                                    if native_av.prepare_episode_prompts(run,draft,folder.parent,gateway=gateway,refresh_durations=True):
+                                        ep["jobs"]=draft["jobs"]
+                                        prompts_updated=True
+                                except (ServiceFailure,KeyError,ValueError):
+                                    # Keep the original duration and prompt together if inputs are missing.
+                                    pass
                             dialogue=native_av.dialogue_by_job(ep) if can_rewrite and ep.get("jobs") else []
                             for i,job in enumerate(ep.get("jobs",[])):
                                 if job.get("done") and not segment_versions.history(run,ep,job)["items"] and (folder/f"native-{i}.mp4").is_file():
@@ -292,6 +318,8 @@ class Production:
                     if run["state"]!="completed":
                         run.update(state="archived",note="此版本已归档，可为相同素材启动音画直出版本。")
                 self.write(conn,run)
+            conn.execute("""DELETE FROM media_preset_activations WHERE slot<>'video'
+                AND preset_id IN (SELECT id FROM media_presets WHERE kind='video')""")
 
     @staticmethod
     def signature(country,locale,direction,episodes):
@@ -317,6 +345,8 @@ class Production:
         with self.store.connect() as conn:
             runs=conn.execute("""SELECT runs.id,runs.project_id,projects.title FROM productions AS runs
                 JOIN projects ON projects.id=runs.project_id""").fetchall()
+            video_models={preset["cost_model"]["key"] for preset in self.media_presets(conn) if preset["kind"]=="video"}
+        settings.ledger.migrate_video_second_prices(video_models)
         settings.ledger.backfill_projects(runs)
         return settings
 
@@ -443,7 +473,6 @@ class Production:
                 storyboard.require(not any(native_av.dialogue_issues(ep) for ep in pending),
                                    "请在分集交付核对未分配时间或未写入提示词的台词")
                 Production.require_generation_references(run,pending,regenerate=regenerate)
-                self.pin_video_preset(conn,run)
                 profile=self.video_profile_for(conn,run)
                 if any(job.get("task") and not job.get("done") for ep in pending for job in ep["jobs"]):
                     try:
@@ -754,13 +783,10 @@ class Production:
         keys={row["service"]:row["cipher"] for row in conn.execute("SELECT service,cipher FROM media_keys")}
         activations={row["slot"]:row["preset_id"] for row in conn.execute("SELECT slot,preset_id FROM media_preset_activations")}
         matches={}
-        applied=[]
-        for row in conn.execute("SELECT id,kind,document,cipher FROM media_presets WHERE cipher IS NOT NULL"):
+        default_video=self.default_video_preset(conn)
+        applied=[default_video["id"]] if default_video else []
+        for row in conn.execute("SELECT id,kind,document,cipher FROM media_presets WHERE kind<>'video' AND cipher IS NOT NULL"):
             fields=json.loads(row["document"])
-            if row["kind"]=="video":
-                if activations.get(fields["video_family"])==row["id"]:
-                    applied.append(row["id"])
-                continue
             current,service=media_presets.snapshot(profile,row["kind"])
             if fields==current and self.same_media_key(keys.get(service),row["cipher"]):
                 matches.setdefault(row["kind"],[]).append(row["id"])
@@ -774,9 +800,7 @@ class Production:
 
     def configured_video_models(self,conn):
         saved=[]
-        rows=conn.execute("""SELECT p.id,p.name,p.document,a.preset_id IS NOT NULL AS active FROM media_presets p
-            LEFT JOIN media_preset_activations a ON a.preset_id=p.id AND a.slot=json_extract(p.document,'$.video_family')
-            WHERE p.kind='video' AND p.cipher IS NOT NULL ORDER BY p.rowid""")
+        rows=conn.execute("SELECT id,name,document FROM media_presets WHERE kind='video' AND cipher IS NOT NULL ORDER BY rowid")
         for row in rows:
             settings=json.loads(row["document"])
             family=settings["video_family"]
@@ -784,9 +808,14 @@ class Production:
             model=preset_profile.cost_model("video")
             saved.append(dict(value=row["id"],preset_id=row["id"],family=family,
                               label=f"{row['name']} · {model['model']}",limits=MODELS[family].limits,
-                              model_key=model["key"],protocol=preset_profile.video_protocol(),
-                              active=bool(row["active"])))
+                              model_key=model["key"],protocol=preset_profile.video_protocol()))
         return saved
+
+    @staticmethod
+    def default_video_preset(conn):
+        return conn.execute("""SELECT p.id,json_extract(p.document,'$.video_family') AS family
+            FROM media_preset_activations a JOIN media_presets p ON p.id=a.preset_id
+            WHERE a.slot='video' AND p.kind='video' AND p.cipher IS NOT NULL""").fetchone()
 
     @staticmethod
     def video_preset_for(conn,run):
@@ -794,9 +823,6 @@ class Production:
             return conn.execute("""SELECT id,document,cipher FROM media_presets WHERE id=? AND kind='video'
                 AND cipher IS NOT NULL AND json_extract(document,'$.video_family')=?""",
                 (selected["id"],run["video_family"])).fetchone()
-        return conn.execute("""SELECT p.id,p.document,p.cipher FROM media_preset_activations a
-            JOIN media_presets p ON p.id=a.preset_id AND a.slot=json_extract(p.document,'$.video_family')
-            WHERE a.slot=? AND p.kind='video' AND p.cipher IS NOT NULL""",(run["video_family"],)).fetchone()
 
     def video_profile_for(self,conn,run,profile=None):
         profile=self.profile(conn) if profile is None else profile
@@ -807,10 +833,6 @@ class Production:
             profile=profile.model_copy(update={route.field:"",route.connection+"_base":""})
             selected=None
         return profile.for_production({**run,"video_configuration":selected})
-
-    def pin_video_preset(self,conn,run):
-        if not run.get("video_configuration") and (row:=self.video_preset_for(conn,run)):
-            run["video_configuration"]=dict(id=row["id"])
 
     def video_keys_for(self,conn,run,profile,keys=None):
         source=self.keys(conn,("storage",)) if keys is None else keys
@@ -851,8 +873,6 @@ class Production:
             if edit.id:
                 conn.execute("UPDATE media_presets SET name=?,document=?,cipher=? WHERE id=?",
                              (edit.name,json.dumps(fields),protected,preset_id))
-                if edit.kind=="video":
-                    conn.execute("DELETE FROM media_preset_activations WHERE preset_id=? AND slot!=?",(preset_id,edit.family))
             else:
                 preset_id=str(uuid4())
                 conn.execute("INSERT INTO media_presets VALUES (?,?,?,?,?)",
@@ -874,10 +894,11 @@ class Production:
             if not row:
                 raise HTTPException(404,"找不到这套模型配置")
             profile=self.profile(conn)
-            applied=self.applied_media_preset_ids(conn,profile)
-            storyboard.require(preset_id not in applied,"这套配置正在全局使用，请先应用另一套配置")
             if row["kind"]=="video":
                 storyboard.require(not self.video_preset_referenced(conn,preset_id),"这套配置仍被制作版本使用，暂时无法删除")
+            else:
+                storyboard.require(preset_id not in self.applied_media_preset_ids(conn,profile),
+                                   "这套配置正在全局使用，请先应用另一套配置")
             conn.execute("DELETE FROM media_presets WHERE id=?",(preset_id,))
             return dict(profiles=self.media_presets(conn),applied_preset_ids=self.applied_media_preset_ids(conn,profile))
 
@@ -888,16 +909,15 @@ class Production:
             if not row:
                 raise HTTPException(404,"找不到这套模型配置")
             storyboard.require(row["cipher"],"请先在配置中填写 API 密钥")
-            fields=json.loads(row["document"])
-            family=fields.get("video_family")
             if row["kind"]!="video":
+                fields=json.loads(row["document"])
                 current=self.profile(conn)
                 _,service=media_presets.snapshot(MediaProfile.model_validate(fields),row["kind"])
                 profile=MediaProfile.model_validate({**current.model_dump(),**fields})
                 conn.execute("INSERT OR REPLACE INTO media_keys VALUES (?,?)",(service,row["cipher"]))
                 conn.execute("INSERT OR REPLACE INTO media_profile VALUES (1,?)",(profile.model_dump_json(),))
             conn.execute("""INSERT INTO media_preset_activations(slot,preset_id) VALUES (?,?)
-                         ON CONFLICT(slot) DO UPDATE SET preset_id=excluded.preset_id""",(family or row["kind"],preset_id))
+                         ON CONFLICT(slot) DO UPDATE SET preset_id=excluded.preset_id""",(row["kind"],preset_id))
         return self.service_info()
 
     def save_keys(self,edit,*,partial=False):
@@ -1086,10 +1106,14 @@ class Production:
                 run["board"]["revision"]+=1
                 self.write(conn,run)
             else:
-                run = dict(pipeline="native_av",video_family=self.profile(conn).video_family,id=str(uuid4()), project_id=project_id, title=project["title"],
+                default_video=self.default_video_preset(conn)
+                family=default_video["family"] if default_video else self.profile(conn).video_family
+                run = dict(pipeline="native_av",video_family=family,id=str(uuid4()), project_id=project_id, title=project["title"],
                            country=project["country"], locale=project["locale"], state="queued",
                            art_direction=direction, board={"revision":0,"released":False,"images":{},"shared":True},
                            episodes=[{**ep, "stage": "queued"} for ep in episodes])
+                if default_video:
+                    run["video_configuration"]=dict(id=default_video["id"])
                 if commission:
                     run["agent"]=director.new_commission(commission.vision,commission.brief,commission.max_attempts,
                         auto_character_review=commission.auto_character_review.model_dump(),
@@ -1635,17 +1659,13 @@ class Production:
                 if video_models is None:video_models=self.configured_video_models(conn)
             result["resolution_options"]=video.resolution_options()
             result["generation_resolution"]=video.generation_resolution
-            selected=run.get("video_configuration")
-            if selected:
-                chosen=next((option for option in video_models if option["value"]==selected["id"]
-                    and option["family"]==run["video_family"]),None)
-            else:
-                family=run["video_family"]
-                chosen=next((option for option in video_models if option["family"]==family
-                    and option["active"]),None)
+            selected=(run.get("video_configuration") or {}).get("id")
+            chosen=next((option for option in video_models if option["value"]==selected
+                and option["family"]==run["video_family"]),None)
             result["video_model_selection"]=chosen["value"] if chosen else None
             result["video_model_label"]=chosen["label"] if chosen else video.video_model()
         result["video_models"]=video_models or []
+        result["can_recover_video_model"]=can_recover_video_model(run)
         result["storyboard_current"]=run.get("storyboard_format")==native_av.STORYBOARD_FORMAT
         result["source_shots_read"]=sum(bool(c.get("source_reading")) for ep in run["episodes"] for c in ep.get("clips",[]))
         result["dialogue_ready"]=all(ep.get("audio") is False or "lines" in ep for ep in run["episodes"])
@@ -1909,9 +1929,11 @@ def production_router(store,manager=None):
         with store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run=manager.read(conn,str(run_id),str(project_id))
-            review=run["state"]=="storyboard_review" and not run.get("video_confirmed")
+            review=(run["state"]=="storyboard_review" and not run.get("video_confirmed")
+                    and not video_work.manual(run) and not run.get("segment_queue"))
             before_release=run["state"] in {"needs_model","design","needs_services","failed"} and not run["board"]["released"]
-            storyboard.require(run.get("pipeline")=="native_av" and (before_release or review)
+            recovery=can_recover_video_model(run)
+            storyboard.require(run.get("pipeline")=="native_av" and (before_release or review or recovery)
                 and run["board"]["revision"]==body.revision,"本次制作已更新或已进入生成")
             selected=None
             if body.preset_id:
@@ -1921,22 +1943,43 @@ def production_router(store,manager=None):
                 storyboard.require(fields.get("video_family")==body.family,"视频模型配置已更新，请刷新后重试")
                 selected=dict(id=str(body.preset_id))
             family_changed=run["video_family"]!=body.family
-            if not family_changed and run.get("video_configuration")==selected:
+            if recovery:
+                storyboard.require(selected and not family_changed,"请为待继续的任务选择同系列的视频配置")
+                unfinished=any(not job.get("done") and (job.get("task") or job.get("submitting"))
+                               for ep in run["episodes"] for job in ep.get("jobs",[]))
+                if unfinished and run.get("video_configuration"):
+                    storyboard.require(run["video_configuration"]["id"]==selected["id"],"请恢复已提交任务原来使用的视频配置")
+            if not recovery and not family_changed and run.get("video_configuration")==selected:
                 return manager.public(run)
-            run["video_family"]=body.family
+            restored_plans=()
+            if family_changed and review:
+                restored_plans=native_av.switch_storyboard_family(run,body.family)
+            else:
+                run["video_family"]=body.family
+                if family_changed and run["agent"]["phase"]!="planning":native_av.refresh_jobs(run)
             if selected:
                 run["video_configuration"]=selected
             else:
                 run.pop("video_configuration",None)
-            if family_changed and run["agent"]["phase"]!="planning":native_av.refresh_jobs(run)
             if review:
                 profile=manager.video_profile_for(conn,run)
-                native_av.prepare_storyboard(run,manager.root/str(run_id),gateway=profile.uses_seedance_asset_library())
+                native_av.prepare_storyboard(run,manager.root/str(run_id),gateway=profile.uses_seedance_asset_library(),
+                                             restored_plans=restored_plans)
                 for ep in run["episodes"]:
                     for job in ep["jobs"]:
                         library=segment_versions.history(run,ep,job)
                         if library["selected"]:job["done"]=True
             else:
+                if recovery:
+                    profile=manager.video_profile_for(conn,run)
+                    if unfinished:
+                        try:
+                            profile=profile.for_video_task(run.get("video_profile"))
+                        except ServiceFailure as exc:
+                            raise HTTPException(409,str(exc)) from exc
+                        storyboard.require(manager.video_keys_for(conn,run,profile).get(profile.video_service()),
+                                           "请选择已提交任务原来使用的视频接口协议")
+                    run["video_profile"]=profile.video_snapshot()
                 run["board"]["revision"]+=1
             manager.write(conn,run)
         return manager.public(run)

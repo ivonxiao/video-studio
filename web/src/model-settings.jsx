@@ -22,7 +22,6 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   const initial={cos:'storage',generation:'video'}[requestedTab]||requestedTab;
   const [tab,setTab]=useState(sections.some(item=>item.key===initial)?initial:'vision');
   const [mediaOpened,setMediaOpened]=useState(tab!=='vision');
-  const [defaultFamily,setDefaultFamily]=useState(null);
   const [presets,setPresets]=useState([]);
   const [presetId,setPresetId]=useState(null);
   const [presetEditor,setPresetEditor]=useState(null);
@@ -32,8 +31,9 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   const provider=settings?.profile.image_provider;
   const videoFamily=projectVideo?.family||settings?.profile.video_family;
   const projectVideoTab=tab==='video'&&projectVideo;
+  const globalVideoTab=tab==='video'&&!projectVideo;
   const chooseProjectModel=projectVideoTab?.canChange;
-  const limitToProjectFamily=projectVideoTab&&!chooseProjectModel;
+  const limitToProjectFamily=projectVideoTab&&(!chooseProjectModel||projectVideo.recover);
   const availablePresets=presets.filter(preset=>preset.kind===tab&&
     (!limitToProjectFamily||preset.settings.video_family===videoFamily));
   const videoChoices=chooseProjectModel?projectVideo.choices.filter(model=>
@@ -45,6 +45,7 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     value:model.value,label:`${model.label} · ${model.limits[0]}–${model.limits[1]} 秒`,
   })):availablePresets.map(preset=>({label:preset.name+' · '+preset.cost_model.model,value:preset.id}));
   const appliedPresets=availablePresets.filter(preset=>settings?.applied_preset_ids?.includes(preset.id));
+  const defaultVideo=globalVideoTab?appliedPresets[0]:null;
   useEffect(()=>{
     if(!embedded)document.title='模型配置 · Video Studio';
   },[embedded]);
@@ -86,15 +87,6 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     }catch(e){setNotice({type:'error',message:e.message});}
     finally{setBusy(null);}
   }
-  async function saveDefaultModel(){
-    setBusy('default');setNotice(null);
-    try{
-      setSettings(await request('/api/production/services','PATCH',{video_family:defaultFamily}));
-      setDefaultFamily(null);
-      setNotice({type:'success',message:'新项目默认视频模型已保存'});
-    }catch(e){setNotice({type:'error',message:e.message});}
-    finally{setBusy(null);}
-  }
   function presetSaved(result){
     setPresets(result.profiles);setPresetId(result.id);setPresetEditor(null);
     setSettings(current=>({...current,applied_preset_ids:result.applied_preset_ids}));
@@ -117,12 +109,13 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
     try{
       if(chooseProjectModel){
         await projectVideo.apply(selectedVideo);
+        if(projectVideo.recover&&onMediaSaved)await onMediaSaved();
         setPresetNotice('已切换本版本的视频模型');
         return;
       }
       setSettings(await request('/api/production/media-presets/'+selectedPreset.id+'/activate','POST',{}));
       if(continueMedia&&onMediaSaved)await onMediaSaved();
-      setPresetNotice('已应用「'+selectedPreset.name+'」');
+      setPresetNotice(globalVideoTab?'已设为全局默认「'+selectedPreset.name+'」':'已应用「'+selectedPreset.name+'」');
     }catch(e){setPresetError(e.message);}
     finally{setBusy(null);}
   }
@@ -132,13 +125,6 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   }
   const field=(key,label,hint)=> <Form.Item name={key} label={label}><Input placeholder={hint} autoComplete="off"/></Form.Item>;
   const media={
-    video:settings&&!projectVideo&&
-      <fieldset className="provider-fields"><legend>新项目默认模型</legend>
-        <Form.Item label="视频模型系列"><Select aria-label="新项目默认视频模型系列" value={defaultFamily||videoFamily} options={models}
-          disabled={!!busy} onChange={value=>{setDefaultFamily(value);setNotice(null);}}/></Form.Item>
-        <Button loading={busy==='default'} disabled={!!busy||!defaultFamily||defaultFamily===videoFamily}
-          onClick={saveDefaultModel}>保存默认模型</Button>
-      </fieldset>,
     storage:<><p className="model-hint">通过 S3 兼容接口上传媒体文件并签发限时 HTTPS 访问链接。</p>
       {field('storage_base','S3 Endpoint','https://s3.example.com')}
       {field('storage_bucket','存储桶名称','填写服务商提供的桶名')}
@@ -162,12 +148,14 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
               {settings?<>{tab===item.key&&item.key!=='storage'&&<>
                 <fieldset className="provider-fields"><legend>{projectVideoTab?'本版本的视频模型':'已保存的模型配置'}</legend>
                   <p className="model-hint" role="status">{projectVideoTab?<>当前使用{' '}
-                    {projectVideo.label?<Tag color="green">{projectVideo.label}</Tag>:'待配置'}</>:<>当前已应用配置{' '}
+                    {projectVideo.label?<Tag color="green">{projectVideo.label}</Tag>:'待配置'}</>:globalVideoTab?<>全局默认视频配置{' '}
+                    {defaultVideo?<Tag color="green">{defaultVideo.name} · {defaultVideo.cost_model.model}</Tag>:'待配置'}</>:<>当前已应用配置{' '}
                     {appliedPresets.length?appliedPresets.map(preset=><Tag key={preset.id} color="green">{preset.name}</Tag>):'暂无匹配'}</>}
                   </p>
+                  {globalVideoTab&&<p className="model-hint">新制作版本会使用这套默认配置。</p>}
                   <Form.Item label="配置列表"><Select aria-label={chooseProjectModel?'本版本视频模型':'已保存的模型配置'}
                     allowClear={!chooseProjectModel} value={selection} disabled={!!busy}
-                    placeholder={chooseProjectModel?'选择本版本要使用的配置':'选择要编辑或应用的配置'} options={presetOptions}
+                    placeholder={chooseProjectModel?'选择本版本要使用的配置':globalVideoTab?'选择要编辑或设为默认的配置':'选择要编辑或应用的配置'} options={presetOptions}
                     onOpenChange={open=>{if(open&&chooseProjectModel)void projectVideo.refresh();}}
                     onChange={id=>{setPresetId(id);setPresetError('');setPresetNotice('');}}/></Form.Item>
                   <Space wrap>
@@ -179,14 +167,15 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
                         <Button danger loading={busy==='delete'} disabled={!!busy&&busy!=='delete'}>删除所选配置</Button>
                       </Popconfirm>
                     </>}
-                    {chooseProjectModel?<Button loading={busy==='preset'} disabled={!!busy||!selectedVideo||selection===projectVideo.current}
-                      onClick={applyPreset}>应用到本版本</Button>:
-                      selectedPreset&&(!projectVideoTab||continueMedia)&&<Button loading={busy==='preset'} disabled={!!busy}
-                        onClick={applyPreset}>{continueMedia?'应用并继续制作':'应用所选配置'}</Button>}
+                    {chooseProjectModel?<Button loading={busy==='preset'} disabled={!!busy||!selectedVideo||
+                      (!projectVideo.recover&&selection===projectVideo.current)}
+                      onClick={applyPreset}>{projectVideo.recover?'应用并继续制作':'应用到本版本'}</Button>:
+                      selectedPreset&&!projectVideoTab&&<Button loading={busy==='preset'} disabled={!!busy||selectedPreset.id===defaultVideo?.id}
+                        onClick={applyPreset}>{globalVideoTab?'设为全局默认':continueMedia?'应用并继续制作':'应用所选配置'}</Button>}
                   </Space>
                   {selectedVideo&&selectedVideo.family!==projectVideo.family&&<p className="model-hint">
-                    切换模型系列会重新编排分段、台词和提示词。手工修改按模型系列保存，切回时可继续使用。</p>}
-                  {projectVideoTab&&!chooseProjectModel&&!continueMedia&&<p className="model-hint">本版本当前阶段已锁定视频模型。</p>}
+                    首次切换到该模型系列时会按它的限制重新编排。切回已使用的系列时会恢复原分段和生成版本。</p>}
+                  {projectVideoTab&&!chooseProjectModel&&<p className="model-hint">本版本当前阶段已锁定视频模型。</p>}
                   {presetError&&<Alert type="error" showIcon title={presetError}/>}
                   {presetNotice&&<Alert type="success" showIcon title={presetNotice}/>}
                 </fieldset>

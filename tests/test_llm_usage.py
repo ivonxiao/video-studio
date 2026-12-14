@@ -88,7 +88,8 @@ class ModelUsageTest(TestCase):
                 connection=dict(model="standard-model",base_url="https://standard.example/v3",api_key="standard-key"))
             ).raise_for_status().json()["id"]
             client.post(f"{presets}/{first}/activate").raise_for_status()
-            self.assertEqual(client.get(path).raise_for_status().json()[0]["video_model_selection"],first)
+            self.assertEqual(client.get(services).raise_for_status().json()["applied_preset_ids"],[first])
+            self.assertIsNone(client.get(path).raise_for_status().json()[0]["video_model_selection"])
             switched=client.post(f"{path}/{run_id}/video-model",json=dict(
                 family="seedance-2.0-mini",preset_id=saved["id"],revision=1)).raise_for_status().json()
             self.assertEqual(switched["video_model_selection"],saved["id"])
@@ -107,16 +108,31 @@ class ModelUsageTest(TestCase):
             self.assertIn("制作版本",in_use.json()["detail"])
             applied=client.post(f"{presets}/{saved['id']}/activate").raise_for_status().json()
             self.assertEqual(applied["profile"],active)
-            self.assertEqual(set(applied["applied_preset_ids"]),{saved["id"],first})
+            self.assertEqual(applied["applied_preset_ids"],[saved["id"]])
+            self.assertEqual(client.delete(f"{presets}/{saved['id']}").status_code,409)
+            self.assertEqual(client.get(services).raise_for_status().json()["applied_preset_ids"],[saved["id"]])
+            self.assertEqual(client.get(path).raise_for_status().json()[0]["video_model_selection"],saved["id"])
 
             legacy=client.post(f"{path}/{run_id}/video-model",json=dict(
                 family="seedance-2.0-mini",revision=switched["board"]["revision"])).raise_for_status().json()
-            self.assertEqual(legacy["video_model_selection"],saved["id"])
+            self.assertIsNone(legacy["video_model_selection"])
             self.assertEqual([row["value"] for row in legacy["video_models"]],[saved["id"],first])
+            with manager.store.connect() as conn:
+                stalled=manager.read(conn,run_id,project)
+                stalled.update(state="needs_services",missing=["video"],video_confirmed=True)
+                stalled["board"]["released"]=True
+                manager.write(conn,stalled)
+            self.assertTrue(client.get(path).raise_for_status().json()[0]["can_recover_video_model"])
+            blocked=client.post(f"{path}/{run_id}/video-model",json=dict(
+                family="seedance-2.0",preset_id=first,revision=legacy["board"]["revision"]))
+            self.assertEqual(blocked.status_code,409)
+            restored=client.post(f"{path}/{run_id}/video-model",json=dict(
+                family="seedance-2.0-mini",preset_id=saved["id"],revision=legacy["board"]["revision"])).raise_for_status().json()
+            self.assertEqual(restored["video_model_selection"],saved["id"])
             client.patch(services,json=dict(video_key="other-account-secret",video_base="https://other.example/v3")).raise_for_status()
             with manager.store.connect() as conn:
-                first_run=dict(video_family="seedance-2.0")
-                mini_run=dict(video_family="seedance-2.0-mini")
+                first_run=dict(video_family="seedance-2.0",video_configuration=dict(id=first))
+                mini_run=dict(video_family="seedance-2.0-mini",video_configuration=dict(id=saved["id"]))
                 for current, host, key in ((first_run,"https://standard.example/v3","standard-key"),
                                            (mini_run,"https://api.ofox.ai/v1/videos","saved-channel-secret")):
                     profile=manager.video_profile_for(conn,current)
@@ -134,6 +150,41 @@ class ModelUsageTest(TestCase):
             client.put(presets,json=request).raise_for_status()
             prices=client.get("/api/costs/pricing").raise_for_status().json()
             self.assertIsNone(next(row["price"] for row in prices if row["key"]==saved["cost_model"]["key"]))
+
+    def test_existing_video_defaults_are_migrated_and_new_versions_inherit_one_default(self):
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
+            store=ProjectStore(Path(tmp))
+            old_id,old_project=(str(uuid4()) for _ in range(2))
+            with TestClient(create_app(),base_url="http://localhost") as client:
+                presets={family:client.put("/api/production/media-presets",json=dict(kind="video",name=family,family=family,
+                    connection=dict(model=family,base_url="https://video.example/v3",api_key="test-key"))
+                ).raise_for_status().json()["id"] for family in ("seedance-2.0","wan3")}
+                with store.connect() as conn:
+                    conn.executemany("INSERT INTO media_preset_activations VALUES (?,?)",presets.items())
+                    conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(old_project,"已有版本"))
+                    old=dict(id=old_id,project_id=old_project,state="design",pipeline="native_av",video_family="wan3",
+                             board=dict(revision=1,released=False,images={}),agent=dict(phase="planning",assets=[]),episodes=[])
+                    conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(old_id,old_project,"test",old["state"],json.dumps(old)))
+            manager=Production(store)
+            self.assertEqual(manager.service_info()["applied_preset_ids"],[presets["seedance-2.0"]])
+
+            def start_project():
+                pid,eid=(str(uuid4()) for _ in range(2))
+                with store.connect() as conn:
+                    conn.execute("INSERT INTO projects(id,title,country,locale) VALUES (?,?,?,?)",(pid,"新版本","US","en-US"))
+                    conn.execute("INSERT INTO videos VALUES (?,?,?,?,?,?,?)",(eid,pid,1,"part.mp4",".mp4",8,1))
+                with patch.object(manager,"launch"):
+                    return pid,manager.start(pid)
+
+            initial_pid,initial=start_project()
+            self.assertEqual(initial["video_model_selection"],presets["seedance-2.0"])
+            manager.activate_media_preset(presets["wan3"])
+            _,switched=start_project()
+            self.assertEqual((switched["video_family"],switched["video_model_selection"]),("wan3",presets["wan3"]))
+            with store.connect() as conn:
+                self.assertEqual(manager.read(conn,old_id,old_project)["video_configuration"]["id"],presets["wan3"])
+                self.assertEqual(manager.read(conn,initial["id"],initial_pid)["video_configuration"]["id"],
+                                 presets["seedance-2.0"])
 
     def test_seedance_output_tokens_are_priced_without_input_tokens(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
@@ -198,7 +249,7 @@ class ModelUsageTest(TestCase):
                         self.assertEqual(set(applied)&{first[0],second[0]},{preset})
                         with manager.store.connect() as conn:
                             if kind=="video":
-                                run=dict(video_family=family)
+                                run=dict(video_family=family,video_configuration=dict(id=preset))
                                 profile=manager.video_profile_for(conn,run)
                                 keys=manager.video_keys_for(conn,run,profile)
                             else:
@@ -210,15 +261,34 @@ class ModelUsageTest(TestCase):
                     by_key={row["key"]:row for row in client.get(pricing).raise_for_status().json()}
                     self.assertAlmostEqual(by_key[first[1]["key"]]["price"]["unit_rate"],rate)
                     self.assertIsNone(by_key[second[1]["key"]]["price"])
-                    in_use=client.delete(f"{presets}/{first[0]}")
-                    self.assertEqual(in_use.status_code,409)
-                    self.assertIn("全局使用",in_use.json()["detail"])
-                    client.post(f"{presets}/{second[0]}/activate").raise_for_status()
+                    if kind=="video":
+                        ledger=manager.settings().ledger
+                        call=ledger.start_media(first[1],4,"480p")
+                        ledger.finish_media(call,dict(status="success",task_id="video-task",total_tokens=10_000,media_seconds=4))
+                        costs=client.get("/api/costs",params=dict(kind="video")).raise_for_status().json()
+                        receipt=next(row for row in costs["rows"] if row["id"]==call)
+                        self.assertAlmostEqual(receipt["cost"],.07)
+                    else:
+                        in_use=client.delete(f"{presets}/{first[0]}")
+                        self.assertEqual(in_use.status_code,409)
+                        self.assertIn("全局使用",in_use.json()["detail"])
+                        client.post(f"{presets}/{second[0]}/activate").raise_for_status()
                     deleted=client.delete(f"{presets}/{first[0]}").raise_for_status().json()
                     self.assertNotIn(first[0],[row["id"] for row in deleted["profiles"]])
-                    self.assertIn(second[0],deleted["applied_preset_ids"])
+                    if kind=="video":
+                        self.assertNotIn(first[0],deleted["applied_preset_ids"])
+                        self.assertNotIn(second[0],deleted["applied_preset_ids"])
+                        client.post(f"{presets}/{second[0]}/activate").raise_for_status()
+                        remaining=client.delete(f"{presets}/{second[0]}").raise_for_status().json()
+                        self.assertFalse(any(row["kind"]=="video" for row in remaining["profiles"]))
+                        self.assertNotIn(second[0],remaining["applied_preset_ids"])
+                        costs=client.get("/api/costs",params=dict(kind="video")).raise_for_status().json()
+                        self.assertEqual(costs["rows"],[receipt])
+                        self.assertEqual(ledger.pricing()[first[1]["key"]],receipt["pricing"])
+                    else:
+                        self.assertIn(second[0],deleted["applied_preset_ids"])
                     self.assertEqual(client.delete(f"{presets}/{first[0]}").status_code,404)
-            self.assertEqual(len(client.get(presets).raise_for_status().json()),3)
+            self.assertEqual(len(client.get(presets).raise_for_status().json()),2)
 
     def test_applied_preset_identifies_the_selected_copy_and_excludes_unapplied_edits(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
@@ -310,7 +380,7 @@ class ModelUsageTest(TestCase):
             price("image-count","image",unit_rate=.3)
             price("image-token","image_tokens",input_rate=5,image_input_rate=8,output_rate=30)
             price("video-token","tokens",unit_rate=4)
-            price("video-time","second",unit_rate=.15)
+            price("video-time","second",unit_rate=.15,resolution_rates={"480p":.2})
             price("speech-time","second",unit_rate=.02)
             manager=Production(ProjectStore(root))
             ledger=manager.settings().ledger
@@ -368,13 +438,83 @@ class ModelUsageTest(TestCase):
             self.assertEqual(rows["video-token"]["pricing"]["unit_rate"],4)
             self.assertEqual(rows["video-token"]["media_seconds"],7)
             self.assertEqual(rows["video-time"]["duration_source"],"output")
-            self.assertAlmostEqual(rows["video-time"]["cost"],1.425)
+            self.assertEqual(rows["video-time"]["variant"],"480p")
+            self.assertAlmostEqual(rows["video-time"]["cost"],1.9)
             self.assertAlmostEqual(rows["speech-time"]["cost"],.145)
             self.assertEqual(rows["translation-test"]["kind"],"text")
             self.assertEqual(rows["translation-test"]["stage"],"目标语言台词翻译")
             self.assertEqual(client.get("/api/costs?kind=video").json()["totals"]["calls"],2)
             self.assertEqual(client.get("/api/llm/usage").json()["totals"]["calls"],1)
             self.assertNotIn("secret-test",json.dumps(report))
+
+    def test_video_second_prices_are_saved_and_calculated_by_resolution(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            presets="/api/production/media-presets"
+            pricing="/api/costs/pricing"
+            ledger=Production(ProjectStore(Path(tmp))).settings().ledger
+            connection=dict(model="wan3.0-video",base_url="https://video.example/api/v1",api_key="test-secret")
+            rates={"480p":.1,"720p":.2,"1080p":0}
+            price=dict(mode="second",resolution_rates=rates)
+            saved=client.put(presets,json=dict(kind="video",family="wan3",name="按分辨率计价",
+                connection=connection,price=price)).raise_for_status().json()["profiles"][0]["cost_model"]
+            catalog=client.get(pricing).raise_for_status().json()
+            self.assertEqual(next(row for row in catalog if row["key"]==saved["key"])["price"]["resolution_rates"],rates)
+            self.assertEqual(client.put(presets,json=dict(kind="speech",name="ASR",connection=connection,price=price)).status_code,422)
+
+            calls={variant:ledger.start_media(saved,5,variant) for variant in ("480p","720P","1080p","4k",None)}
+            for call in calls.values():
+                ledger.finish_media(call,dict(status="success",media_seconds=5))
+
+            def details():
+                return {row["id"]:row for row in client.get("/api/costs?kind=video").raise_for_status().json()["rows"]}
+
+            rows=details()
+            self.assertEqual([rows[calls[variant]]["cost"] for variant in calls],[.5,1,0,None,None])
+            updated={**price,"unit_rate":.4,"resolution_rates":{**rates,"720p":.3}}
+            client.put(pricing,json=dict(model_key=saved["key"],price=updated)).raise_for_status()
+            new=ledger.start_media(saved,5,"720p")
+            ledger.finish_media(new,dict(status="success",media_seconds=5))
+            rows=details()
+            self.assertEqual(rows[calls["720P"]]["cost"],1)
+            self.assertEqual(rows[new]["cost"],1.5)
+            for variant in ("4k",None):
+                self.assertEqual(rows[calls[variant]]["cost"],2)
+                self.assertEqual(rows[calls[variant]]["price_source"],"backfill")
+
+    def test_existing_video_second_price_moves_to_480p(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            manager=Production(ProjectStore(Path(tmp)))
+            ledger=manager.settings().ledger
+            models={}
+            for name,kind in (("legacy-video","video"),("new-default","video"),("legacy-speech","speech")):
+                saved=client.put("/api/production/media-presets",json=dict(kind=kind,name=name,
+                    family="wan3" if kind=="video" else None,
+                    connection=dict(model=name,base_url="https://api.example/v1",api_key="test-key")
+                )).raise_for_status().json()
+                models[name]=next(row["cost_model"] for row in saved["profiles"] if row["id"]==saved["id"])
+            legacy=json.dumps(dict(mode="second",unit_rate=.25,currency="USD"))
+            video=models["legacy-video"]
+            with manager.store.connect() as conn:
+                conn.executemany("INSERT INTO media_model_pricing VALUES (?,?)",
+                                 [(models[name]["key"],legacy) for name in ("legacy-video","legacy-speech")])
+            ledger.save_price(models["new-default"]["key"],MediaPrice(mode="second",unit_rate=.5))
+            historical=ledger.start_media(video,4,"720p")
+            ledger.finish_media(historical,dict(status="success",media_seconds=4,price_source="backfill"))
+
+            prices={row["model"]:row["price"] for row in client.get("/api/costs/pricing").raise_for_status().json()}
+            self.assertEqual(prices["legacy-video"]["resolution_rates"],{"480p":.25})
+            self.assertIsNone(prices["legacy-video"]["unit_rate"])
+            self.assertEqual(prices["legacy-video"]["currency"],"USD")
+            self.assertEqual(prices["new-default"]["unit_rate"],.5)
+            self.assertEqual(prices["legacy-speech"],json.loads(legacy))
+            call=ledger.start_media(video,4,"720p")
+            ledger.finish_media(call,dict(status="success",media_seconds=4))
+            costs={row["id"]:row for row in client.get("/api/costs?kind=video").raise_for_status().json()["rows"]}
+            self.assertIsNone(costs[call]["cost"])
+            self.assertEqual(costs[historical]["cost"],1)
+            self.assertEqual(costs[historical]["pricing"],json.loads(legacy))
 
     def test_costs_group_all_versions_of_one_project_and_keep_asr_separate(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \

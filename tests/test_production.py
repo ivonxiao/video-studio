@@ -69,10 +69,10 @@ class TestServices:
 
 class ProductionTest(unittest.TestCase):
     @staticmethod
-    def enable_test_video(manager):
+    def bind_test_video(manager,run):
         preset=manager.save_media_preset(PresetSave(kind="video",name="测试视频配置",family="seedance-2.0",
             connection=dict(model="test-model",base_url="https://video.example/v3",api_key="test-key")))
-        manager.activate_media_preset(preset["id"])
+        run["video_configuration"]=dict(id=preset["id"])
 
     def test_wearable_state_does_not_invent_actions_or_backfill_an_unobserved_state(self):
         from video_studio import wearable_continuity
@@ -720,6 +720,96 @@ class ProductionTest(unittest.TestCase):
         native_av.plan_draft_dialogue(run,saved)
         self.assertEqual(saved["jobs"],[dict(base,done=True)])
 
+    def test_pending_dialogue_is_retimed_alongside_saved_video_segments(self):
+        reading=dict(camera="固定近景",opening="人物站立",change="开口说话",closing="保持站姿")
+        family="wan3"
+        text="Maya, the shop never had a valid business permit at all. That contract is completely fake."
+        jobs=[dict(start=n*54,frames=54,duration=3,shots=[n],asset_ids=[],real_time=True,
+                   prompt="当前提示词",prompt_format=native_av.VIDEO_PROMPT_FORMAT) for n in range(4)]
+        jobs[0]["task"]="submitted-task"
+        edited_slot=native_av.prompt_slot(family,jobs[1])
+        saved_slot=native_av.prompt_slot(family,jobs[2])
+        previous_slot=native_av.prompt_slot("seedance-2.0-mini",dict(jobs[3],duration=6))
+        versions={slot:{"items":[{"id":slot}]} for slot in (saved_slot,previous_slot)}
+        episode=dict(id="episode",jobs=jobs,segment_versions=versions,prompt_edits={edited_slot:"手工提示词"},
+            clips=[dict(start=job["start"],frames=54,source_reading=reading) for job in jobs],
+            lines=[dict(start=job["start"]/24+.2,end=(job["start"]+54)/24,speaker="角色",text=text) for job in jobs])
+        run=dict(country="US",locale="en-US",video_family=family,agent=dict(assets=[],staging=[]),board=dict(images={}))
+        self.assertTrue(native_av.prepare_episode_prompts(run,episode,Path("unused"),refresh_durations=True))
+        self.assertEqual([job["duration"] for job in jobs],[3,3,3,6])
+        self.assertEqual([job["prompt"] for job in jobs[:3]],["当前提示词"]*3)
+        self.assertIn("本段 6 秒",jobs[3]["prompt"])
+        self.assertIn(text,jobs[3]["prompt"])
+        self.assertEqual(set(episode["segment_versions"]),{saved_slot,previous_slot})
+        self.assertFalse(native_av.prepare_episode_prompts(run,episode,Path("unused"),refresh_durations=True))
+
+        rebuilt=dict(episode,jobs=[dict(start=jobs[3]["start"],frames=54,duration=4,shots=[3],asset_ids=[])])
+        native_av.plan_draft_dialogue(dict(run,video_family="seedance-2.0-mini"),rebuilt)
+        self.assertEqual(native_av.prompt_slot("seedance-2.0-mini",rebuilt["jobs"][0]),previous_slot)
+
+    def test_short_draft_merges_across_a_shot_boundary_and_keeps_each_look(self):
+        assets=[dict(candidate=key,kind="characters",parent="role") for key in ("blue","gray","red")]
+        clips=[dict(start=0,frames=97,look_spans=[dict(start=0,asset_ids=["blue"]),dict(start=96,asset_ids=["gray"])]),
+               dict(start=97,frames=120,asset_ids=["red"])]
+        episode=dict(clips=clips)
+        run=dict(video_family="wan3",locale="en-US",agent=dict(assets=assets))
+        episode["jobs"]=native_av.plan_jobs(episode,"wan3",assets)
+        self.assertEqual([job["duration"] for job in episode["jobs"]],[4,2,5])
+        native_av.plan_draft_dialogue(run,episode)
+        first,merged=episode["jobs"]
+        self.assertEqual((first["duration"],merged["start"],merged["frames"],merged["duration"]),(4,96,121,6))
+        self.assertEqual(native_av.shot_asset_ids(clips[0],merged),["gray"])
+        self.assertEqual(native_av.shot_asset_ids(clips[1],merged),["red"])
+
+        clips[1]["frames"]=720
+        episode["jobs"]=native_av.plan_jobs(episode,"wan3",assets)
+        native_av.plan_draft_dialogue(run,episode)
+        self.assertEqual([job["duration"] for job in episode["jobs"]],[4,2,30])
+
+        episode=dict(clips=[dict(start=0,frames=120),dict(start=120,frames=192)],jobs=[
+            dict(start=0,frames=120,duration=5,shots=[0],asset_ids=[]),
+            dict(start=120,frames=192,duration=8,shots=[1],asset_ids=[])])
+        native_av.plan_draft_dialogue(run,episode)
+        self.assertEqual([(job["shots"],job["duration"]) for job in episode["jobs"]],[([0,1],13)])
+
+        episode=dict(clips=[dict(start=0,frames=48)],jobs=[dict(start=0,frames=48,duration=2,shots=[0],asset_ids=[])])
+        native_av.plan_draft_dialogue(dict(run,video_family="minimax-h3"),episode)
+        self.assertEqual(episode["jobs"][0]["duration"],4)
+
+    def test_model_switch_recovers_old_segment_boundaries_and_restores_saved_plans(self):
+        pid,rid,eid,version=[str(uuid4()) for _ in range(4)]
+        reading=dict(camera="固定近景",opening="人物站立",change="开口说话",closing="保持站姿")
+        text="Maya, the shop never had a valid business permit at all. That contract is completely fake."
+        take=dict(id=version,number=1,frames=168)
+        episode=dict(id=eid,position=1,stage="prepared",audio=True,frames=132,
+            clips=[dict(start=0,frames=54,source_reading=reading),dict(start=54,frames=78,source_reading=reading)],
+            lines=[dict(start=.6,end=2.05,speaker="角色",text=text)],
+            jobs=[dict(start=0,frames=132,duration=8,shots=[0,1],asset_ids=[],prompt=text)],
+            segment_versions={"seedance-2.0-mini/54/78/7":dict(items=[take],selected=version,last_number=1)})
+        run=dict(id=rid,project_id=pid,state="storyboard_review",pipeline="native_av",video_confirmed=False,
+            country="US",locale="en-US",video_family="wan3",storyboard_format=native_av.STORYBOARD_FORMAT,
+            board=dict(released=True,revision=1,images={}),agent=dict(phase="production",assets=[],staging=[],events=[]),
+            episodes=[episode])
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            client.post("/api/projects",json=dict(id=pid,title="分段编排")).raise_for_status()
+            with ProjectStore(Path(tmp)).connect() as conn:
+                conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
+            path=f"/api/projects/{pid}/productions/{rid}/video-model"
+            revision=1
+            for family in ("seedance-2.0-mini","wan3","seedance-2.0-mini"):
+                result=client.post(path,json=dict(family=family,revision=revision)).raise_for_status().json()
+                revision=result["board"]["revision"]
+                jobs=result["episodes"][0]["jobs"]
+                plan=[(job["start"],job["frames"],job["duration"]) for job in jobs]
+                if family=="wan3":
+                    self.assertEqual(plan,[(0,132,8)])
+                else:
+                    self.assertEqual(plan,[(0,54,6),(54,78,7)])
+                    self.assertEqual(jobs[1]["versions"]["selected"],version)
+                    self.assertFalse(jobs[1]["needs_video_generation"])
+                    self.assertIn("本段 6 秒",jobs[0]["prompt"])
+
     def test_manual_prompt_and_dialogue_edits_stay_in_sync_in_a_completed_episode(self):
         pid,rid,eid,version=[str(uuid4()) for _ in range(4)]
         line="Isn't that Zhao Meixia?"
@@ -738,7 +828,7 @@ class ProductionTest(unittest.TestCase):
                  agent=dict(phase="completed",assets=[],staging=[],events=[]),episodes=[episode])
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
             with TestClient(create_app(),base_url="http://localhost") as client,patch.object(Production,"launch") as launch:
-                self.enable_test_video(Production(ProjectStore(Path(tmp))))
+                self.bind_test_video(Production(ProjectStore(Path(tmp))),run)
                 with closing(sqlite3.connect(Path(tmp)/"projects.sqlite3")) as conn,conn:
                     conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                     conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
@@ -2098,10 +2188,10 @@ class ProductionTest(unittest.TestCase):
                      video_family="seedance-2.0",storyboard_format=native_av.STORYBOARD_FORMAT,
                      episodes=[episode(first,1),episode(second,2)],board=dict(released=True,shared=True,revision=1,images={}),
                      agent=dict(phase="production",vision=True,assets=[],events=[]))
+            self.bind_test_video(manager,run)
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"scope",run["state"],json.dumps(run)))
-            self.enable_test_video(manager)
             seen=[]
             def render(_manager,_run,ep,_folder,_services):
                 seen.append(ep["id"])
@@ -2153,10 +2243,10 @@ class ProductionTest(unittest.TestCase):
                     segment_versions.history(run,ep,job).update(selected=old,last_number=1,items=[dict(id=old,number=1)])
                     make_source(segment_versions.file_for(folder,old),True,1)
                 run["episodes"].append(ep)
+            self.bind_test_video(manager,run)
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"redo",run["state"],json.dumps(run)))
-            self.enable_test_video(manager)
             services=TestServices()
             def submit(_prompt,_refs,duration,_ratio):
                 key=str(uuid4())
@@ -2232,7 +2322,7 @@ class ProductionTest(unittest.TestCase):
                      episodes=[ep])
             base=f"/api/projects/{pid}/productions/{rid}"
             with TestClient(create_app(),base_url="http://localhost") as client,patch.object(Production,"launch") as launch:
-                self.enable_test_video(Production(ProjectStore(Path(tmp))))
+                self.bind_test_video(Production(ProjectStore(Path(tmp))),run)
                 with closing(sqlite3.connect(Path(tmp)/"projects.sqlite3")) as conn:
                     with conn:
                         conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
@@ -2334,10 +2424,10 @@ class ProductionTest(unittest.TestCase):
                      country="MX",locale="es-MX",board=dict(released=True,revision=1,images={}),episodes=[ep],
                      segment_mode=True,segment_queue=[dict(id=key,episode=eid,start=i*24)
                                                      for i,key in enumerate((first,second))])
+            self.bind_test_video(manager,run)
             with store.connect() as conn:
                 conn.execute("INSERT INTO projects (id,title) VALUES (?,?)",(pid,"短剧"))
                 conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"takes",run["state"],json.dumps(run)))
-            self.enable_test_video(manager)
             attempts=[]
             lock=Lock()
             def fake_render(checkpoint,local_run,local_ep,_folder,job,index,_cues,_services):

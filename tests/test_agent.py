@@ -471,7 +471,8 @@ class AgentTest(TestCase):
                     preset=client.put(presets,json=dict(kind="video",family="seedance-2.0",name="测试视频配置",
                         connection=dict(model="video-test",base_url="https://video.example/v3",api_key="test"))
                     ).raise_for_status().json()["id"]
-                    client.post(f"{presets}/{preset}/activate").raise_for_status()
+                    run=client.post(base+"/video-model",json=dict(revision=run["board"]["revision"],
+                        family="seedance-2.0",preset_id=preset)).raise_for_status().json()
                     held,release=Event(),Event()
                     both_held=Event()
                     awaiting=set()

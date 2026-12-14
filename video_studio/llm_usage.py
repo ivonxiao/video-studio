@@ -123,6 +123,23 @@ class Ledger:
         with self.store.connect() as conn:
             return {row["model_key"]:json.loads(row["document"]) for row in conn.execute("SELECT * FROM media_model_pricing")}
 
+    @staticmethod
+    def legacy_video_price(document):
+        price=json.loads(document)
+        if price.get("mode")=="second" and "resolution_rates" not in price and (rate:=price.get("unit_rate")) is not None:
+            return MediaPrice.model_validate({**price,"unit_rate":None,"resolution_rates":{"480p":rate}}).model_dump_json()
+
+    def migrate_video_second_prices(self, model_keys):
+        if not model_keys:
+            return
+        with self.store.connect() as conn:
+            rows=conn.execute("SELECT model_key,document FROM media_model_pricing").fetchall()
+            for row in rows:
+                key,document=row["model_key"],row["document"]
+                if key in model_keys and (migrated:=self.legacy_video_price(document)):
+                    self.execute(conn,"UPDATE media_model_pricing SET document=? WHERE model_key=? AND document=?",
+                                 (migrated,key,document))
+
     def clear_calls(self, project_id):
         with self.store.connect() as conn:
             if project_id is not None:
@@ -143,6 +160,8 @@ class Ledger:
             row=self.execute(conn,"SELECT document FROM media_model_pricing WHERE model_key=?",(model["key"],)).fetchone()
             snapshot=row["document"] if row else None
             price=MediaPrice.model_validate_json(snapshot) if snapshot else None
+            if price and price.mode=="second" and price.second_rate(variant) is None:
+                snapshot=price=None
             self.execute(conn,"""INSERT INTO llm_calls(id,started,run_id,stage,model,protocol,kind,endpoint,model_key,
                 token_limit,currency,status,price_snapshot,requested_seconds,variant,project_id,project_title)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -190,6 +209,9 @@ class Ledger:
                 backfilled=row["price_source"]=="backfill" or row["price_snapshot"] is None
                 snapshot=row["current_price"] if backfilled else row["price_snapshot"]
                 if not snapshot:
+                    continue
+                if (backfilled and row["kind"]=="video" and row["price_snapshot"] and row["cost"] is not None
+                        and snapshot==self.legacy_video_price(row["price_snapshot"])):
                     continue
                 price=MediaPrice.model_validate_json(snapshot)
                 values=dict(cost=price.cost(dict(row)),currency=price.currency,price_snapshot=snapshot)

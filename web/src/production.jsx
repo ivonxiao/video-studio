@@ -930,7 +930,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
       <ModelSettings embedded request={request} initialTab={typeof settings==='string'?settings:missing[0]||'image'}
         projectVideo={run?.pipeline==='native_av'?{
           family:run.video_family,label:run.video_model_label,current:run.video_model_selection,choices:run.video_models||[],
-          canChange:!run.segment_mode&&(run.state==='storyboard_review'&&!run.video_confirmed||
+          recover:run.can_recover_video_model,
+          canChange:run.can_recover_video_model||!run.segment_mode&&(run.state==='storyboard_review'&&!run.video_confirmed||
             ['needs_model','needs_services','failed','design'].includes(run.state)&&!run.board?.released),
           apply:applyVideoModel,refresh:load,
         }:undefined}

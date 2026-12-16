@@ -253,9 +253,9 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
     if receipt.final_attempt and issubclass(schema,InventoryFields):
         validation_context=dict(context,recover_optional_fields=True)
 
-    def output_error(title,detail,hint):
+    def output_error(title,detail,hint,**extra):
         return ModelFailure(title,detail,hint,model=safe_text(config.model,config.api_key.get_secret_value()),
-                            protocol=config.protocol,stage=stage,images=image_count,videos=videos,token_limit=config.max_output_tokens)
+                            protocol=config.protocol,stage=stage,images=image_count,videos=videos,token_limit=config.max_output_tokens,**extra)
     def incomplete(reason):
         known={"length":"达到输出长度限制","max_output_tokens":"达到输出长度限制",
                "content_filter":"触发内容过滤","refusal":"模型拒绝作答"}
@@ -278,7 +278,7 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
                 if not raw.output_text:
                     if any(getattr(part,"type",None)=="refusal" for item in getattr(raw,"output",[]) for part in getattr(item,"content",[]) or []):
                         raise incomplete("refusal")
-                    raise output_error("模型返回空结果","响应没有可解析的结构化内容。","请核对接口协议和结构化输出支持。")
+                    raise output_error("模型返回空结果","响应没有可解析的结构化内容。","请核对接口协议和结构化输出支持。",category="empty_output")
                 return schema.model_validate_json(raw.output_text,context=validation_context)
             content=[{"type":"text","text":query}]
             for title,picture in pictures:
@@ -288,14 +288,14 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
                 {"role":"user","content":content}],response_format={"type":"json_object"})
             receipt.capture(raw)
             if not getattr(raw,"choices",None):
-                raise output_error("模型返回空结果","Chat Completions 响应缺少 choices。","请核对接口协议。")
+                raise output_error("模型返回空结果","Chat Completions 响应缺少 choices。","请核对接口协议。",category="empty_output")
             choice=raw.choices[0]
             if choice.finish_reason in {"length","content_filter"}:
                 raise incomplete(choice.finish_reason)
             if getattr(choice.message,"refusal",None):
                 raise incomplete("refusal")
             if not getattr(choice.message,"content",None):
-                raise output_error("模型返回空结果","响应缺少 message.content。","请确认模型支持 JSON 输出。")
+                raise output_error("模型返回空结果","响应缺少 message.content。","请确认模型支持 JSON 输出。",category="empty_output")
             return schema.model_validate_json(choice.message.content,context=validation_context)
     except (OpenAIError,ValidationError,ValueError) as exc:
         failure=diagnostic(exc,config,stage,image_count)

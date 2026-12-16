@@ -173,6 +173,15 @@ SET_PROP_EVIDENCE = (
     "its function, entrances and paths used by the actors, important landmarks and time of day where visible. "
     "For a prop, record its function, physical format and exact readable story clues. Identify which colors, "
     "marks or shapes carry a plot meaning so other art and styling can be redesigned for the target market."
+    " When a garment or accessory from a character's look is featured in its own shot or insert, catalogue it "
+    "also as a standalone prop. This includes a close-up of a worn accessory or a shot focused on an item "
+    "being removed, folded, picked up, carried, handed over or put back on. Keep the item in the look design "
+    "when worn. Give the standalone prop its own identity ID, name, visible evidence and description of its "
+    "color, material and distinctive details. Record the prop in the frames or beats where it is featured, "
+    "including when the wearer is off-screen. Reuse its prop ID when the same item reappears. "
+    "For example, register a military-green jacket as a prop when it is shown folded on a chair and picked up "
+    "later, while keeping it in the character's jacket look. Ordinary clothing visible only as part of a look "
+    "stays in that look."
 )
 
 

@@ -40,6 +40,14 @@ MEDIA_COLUMNS = {
     "http_status": "INTEGER", "error_code": "TEXT",
 }
 TOKEN_RATES = ("input_rate","cached_input_rate","output_rate")
+
+
+def text_token_cost(inputs, cached, outputs, input_rate, cached_rate, output_rate):
+    if inputs is None and cached is None and outputs is None:
+        return None
+    # Prompt tokens include cache hits. If only cache hits are reported, count those inputs.
+    return input_output_cost(inputs if inputs is not None else cached or 0,
+                             cached or 0, outputs or 0, input_rate, cached_rate, output_rate)
 TOKEN_METRICS = """sum(input_tokens) AS input_tokens, sum(cached_tokens) AS cached_tokens,
     sum(output_tokens) AS output_tokens, sum(total_tokens) AS tokens"""
 METRICS = f"""count(*) AS calls, count(cost) AS priced,
@@ -241,7 +249,7 @@ class Ledger:
             if not has_rate or currency==profile["currency"]:
                 values={name:rate if rate is not None else profile[name] for name,rate in values.items()}
                 currency=profile["currency"]
-        cost=input_output_cost(row["input_tokens"],row["cached_tokens"],row["output_tokens"],
+        cost=text_token_cost(row["input_tokens"],row["cached_tokens"],row["output_tokens"],
                                *(values[name] for name in TOKEN_RATES))
         return dict(values,currency=currency,cost=cost)
 
@@ -299,8 +307,8 @@ class Receipt:
             cached=cached_input_tokens(u)
             if inputs is not None and outputs is not None:
                 if total is None:total=inputs+outputs
-                self.values["cost"]=input_output_cost(inputs,cached,outputs,self.config.input_rate,
-                                                       self.config.cached_input_rate,self.config.output_rate)
+            self.values["cost"]=text_token_cost(inputs,cached,outputs,self.config.input_rate,
+                                                self.config.cached_input_rate,self.config.output_rate)
             self.values.update(input_tokens=inputs,output_tokens=outputs,total_tokens=total,
                 cached_tokens=cached,
                 reasoning_tokens=getattr(getattr(u,"output_tokens_details",getattr(u,"completion_tokens_details",None)),"reasoning_tokens",None))
@@ -344,6 +352,7 @@ def request_with_retries(config,stage,invoke,max_retries=2,*,retry_server=False,
     validation_failures=0
     server_failures=0
     read_timeout_retried=False
+    empty_output_retried=False
     for attempt in range(max_retries+1):
         check_run_active()
         if guard:=request_guard.get():
@@ -355,6 +364,14 @@ def request_with_retries(config,stage,invoke,max_retries=2,*,retry_server=False,
         except (ModelFailure,ValidationError,APIStatusError) as exc:
             diagnostic=exc.diagnostic if isinstance(exc,ModelFailure) else {}
             status=exc.status_code if isinstance(exc,APIStatusError) else diagnostic.get("http_status")
+            if diagnostic.get("category")=="empty_output":
+                if empty_output_retried or attempt==max_retries:
+                    if empty_output_retried:
+                        diagnostic["empty_output_retries"]=1
+                    raise
+                empty_output_retried=True
+                guidance=diagnostic["detail"]
+                continue
             if retry_read_timeout and diagnostic.get("category")=="read_timeout":
                 if read_timeout_retried or attempt==max_retries:
                     if read_timeout_retried:

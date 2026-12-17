@@ -63,7 +63,8 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(request.headers["Authorization"], "Bearer test-only")
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "studio-local")
-            self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertEqual(payload["response_format"]["type"], "json_schema")
+            self.assertTrue(payload["response_format"]["json_schema"]["strict"])
             return httpx.Response(200, json={
                 "id": "test", "created": 0, "model": "studio-local", "object": "chat.completion",
                 "choices": [{

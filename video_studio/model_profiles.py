@@ -31,7 +31,7 @@ class ModelProfiles:
             default_id TEXT REFERENCES studio_llm_profiles(id), assets_id TEXT REFERENCES studio_llm_profiles(id),
             storyboard_id TEXT REFERENCES studio_llm_profiles(id))""")
         conn.execute("INSERT INTO studio_llm_routing(id,version) VALUES(1,0) ON CONFLICT DO NOTHING")
-        if legacy and not self.routing(conn)["default_id"]:
+        if legacy and self.routing(conn)["version"] == 0:
             options = legacy.get("options", {})
             self.insert(conn, LEGACY_PROFILE, legacy["model"],
                         (*(legacy[key] for key in FIELDS), legacy["secret"],
@@ -141,6 +141,25 @@ class ModelProfiles:
             if is_profile:
                 return dict(id=key, **self.catalogue(conn))
             return self.public(self.row(conn, key))
+
+    def delete_profile(self, key):
+        from .store import Conflict, NotFound
+
+        with self.store.connect() as conn:
+            routing = self.routing(conn, lock=True)
+            if not self.row(conn, key):
+                raise NotFound("找不到该模型配置")
+            if routing["default_id"] == key:
+                other = self.sql(conn, "SELECT 1 FROM studio_llm_profiles WHERE id<>? LIMIT 1", (key,)).fetchone()
+                if other:
+                    raise Conflict("这是默认模型，请先切换默认模型再删除")
+            self.sql(conn, """UPDATE studio_llm_routing SET
+                default_id=CASE WHEN default_id=? THEN NULL ELSE default_id END,
+                assets_id=CASE WHEN assets_id=? THEN NULL ELSE assets_id END,
+                storyboard_id=CASE WHEN storyboard_id=? THEN NULL ELSE storyboard_id END,
+                version=version+1 WHERE id=1 AND (default_id=? OR assets_id=? OR storyboard_id=?)""", (key,)*6)
+            self.sql(conn, "DELETE FROM studio_llm_profiles WHERE id=?", (key,))
+            return self.catalogue(conn)
 
     def assign(self, edit):
         from .store import Conflict, NotFound

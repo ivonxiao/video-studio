@@ -39,8 +39,8 @@ export default function ModelSettings({request,embedded=false,afterSave,initialT
   const videoChoices=chooseProjectModel?projectVideo.choices.filter(model=>
     availablePresets.some(preset=>preset.id===model.preset_id)):[];
   const selection=presetId??(chooseProjectModel?projectVideo.current??undefined:undefined);
-  const selectedPreset=availablePresets.find(preset=>preset.id===selection);
   const selectedVideo=videoChoices.find(model=>model.value===selection);
+  const selectedPreset=availablePresets.find(preset=>preset.id===(selectedVideo?.preset_id??selection));
   const presetOptions=chooseProjectModel?videoChoices.map(model=>({
     value:model.value,label:`${model.label} · ${model.limits[0]}–${model.limits[1]} 秒`,
   })):availablePresets.map(preset=>({label:preset.name+' · '+preset.cost_model.model,value:preset.id}));

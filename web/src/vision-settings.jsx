@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {Alert, Button, Form, Input, InputNumber, Select, Space, Spin} from 'antd';
+import {Alert, Button, Form, Input, InputNumber, Popconfirm, Select, Space, Spin} from 'antd';
 import {PlusOutlined} from '@ant-design/icons';
 import ModelConfigDialog from './model-config-dialog.jsx';
 
@@ -47,7 +47,7 @@ function VisionProfileDialog({request,profile,onSaved,onClose}){
   const canReuseKey=!!profile&&profile.protocol===protocol&&profile.base_url===baseUrl?.trim().replace(/\/+$/,'');
   const {name,model,currency,input_rate,cached_input_rate,output_rate,max_output_tokens,inventory_mode,base_url}=profile||defaults;
   const initial={name,model,currency,input_rate,cached_input_rate,output_rate,max_output_tokens,inventory_mode,base_url,
-    protocol:(profile||defaults).protocol};
+    protocol:(profile||defaults).protocol,chat_output_format:profile?.chat_output_format||'json_schema'};
 
   useEffect(()=>{
     if(!notice)return;
@@ -84,6 +84,10 @@ function VisionProfileDialog({request,profile,onSaved,onClose}){
       <Form.Item name="protocol" label="接口协议" rules={[{required:true,message:'请选择协议'}]}>
         <Select options={protocols}/>
       </Form.Item>
+      {protocol==='chat_completions'&&<Form.Item name="chat_output_format" label="结构化输出">
+        <Select options={[{value:'json_schema',label:'严格 JSON Schema（默认）'},
+          {value:'json_object',label:'JSON 对象（兼容模式）'}]}/>
+      </Form.Item>}
       <Form.Item name="base_url" label="接口 Base URL" rules={[{required:true,message:'请输入接口地址'}]}>
         <Input autoComplete="off" placeholder="https://服务商地址/v1"/>
       </Form.Item>
@@ -154,6 +158,15 @@ export default function VisionSettings({request,afterSave}) {
     setNotice({type:'success',message:'模型配置已保存'});
   }
 
+  async function deleteProfile() {
+    await perform('delete',async()=>{
+      const data=await request('/api/llm/profiles/'+profile.id,'DELETE');
+      setRegistry(data);
+      setSelected(data.routing.default);
+      setNotice({type:'success',message:`已删除「${profile.name}」`});
+    });
+  }
+
   async function assign(stage,profileId) {
     await perform(stage,async()=>{
       const data=await request('/api/llm/routing','PUT',{
@@ -174,10 +187,16 @@ export default function VisionSettings({request,afterSave}) {
           onChange={id=>{setSelected(id);setNotice(null);}}/>
         <Button type="primary" icon={<PlusOutlined/>} disabled={!!busy||!registry} onClick={()=>openProfile()}>新增配置</Button>
       </div>
-      {profile&&<Space align="start" direction="vertical">
+      {profile&&<>
         <p className="model-hint">{profile.base_url}</p>
-        <Button disabled={!!busy} onClick={()=>openProfile(profile)}>编辑所选配置</Button>
-      </Space>}
+        <Space>
+          <Button disabled={!!busy} onClick={()=>openProfile(profile)}>编辑所选配置</Button>
+          <Popconfirm title={`删除「${profile.name}」？`} description="使用此配置的专用环节将沿用默认模型。"
+            okText="删除" cancelText="取消" okButtonProps={{danger:true}} onConfirm={deleteProfile}>
+            <Button danger disabled={!!busy} loading={busy==='delete'}>删除所选配置</Button>
+          </Popconfirm>
+        </Space>
+      </>}
       {notice&&!notice.routing&&<Alert type={notice.type} showIcon title={notice.message}/>}
     </section>
     <ModelRouting registry={registry} options={options} busy={busy} assign={assign}

@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -6,7 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 from openai.lib._parsing._responses import type_to_text_format_param
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 
@@ -17,12 +18,39 @@ from .domain import Content, Decision, Market, RevisionRequest, StrictModel, dec
 MODEL_READ_TIMEOUT_SECONDS = 600
 
 
+def structured_chat(client, config, schema, **request):
+    create = client.chat.completions.create
+    json_mode = {"type": "json_object"}
+    if config.chat_output_format == "json_object":
+        return create(response_format=json_mode, **request)
+    strict = type_to_text_format_param(schema)
+    response_format = {"type": "json_schema", "json_schema": {
+        key: value for key, value in strict.items() if key != "type"
+    }}
+    try:
+        return create(response_format=response_format, **request)
+    except APIStatusError as exc:
+        if exc.status_code not in {400, 422}:
+            raise
+        detail = str(exc.body or "").lower()
+        if not any(field in detail for field in ("response_format", "json_schema", "json schema")):
+            raise
+        if not any(reason in detail for reason in ("unsupported", "not supported", "does not support",
+                                                   "invalid schema", "invalid response_format",
+                                                   "unknown parameter", "unrecognized")):
+            raise
+        logging.getLogger(__name__).info("Structured Chat Completions rejected (HTTP %s); using json_object for %s",
+                                        exc.status_code, config.model)
+        return create(response_format=json_mode, **request)
+
+
 class ModelOptions(StrictModel):
     max_output_tokens: int = Field(default=8192, ge=1, le=1048576)
     input_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     cached_input_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     output_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     currency: Literal["CNY","USD"] = "CNY"
+    chat_output_format: Literal["json_schema", "json_object"] = "json_schema"
     inventory_mode: Literal["video","frames"] = "video"
 
     @field_validator("inventory_mode",mode="before")
@@ -140,7 +168,7 @@ class LLMAdapter:
                 raise ValueError("The model did not return an actionable decision")
             return Decision.model_validate_json(response.output_text)
 
-        response = self.client.chat.completions.create(
+        response = structured_chat(self.client,self.config,Decision,
             model=self.config.model, **self.config.output_budget,
             messages=[
                 {"role": "system", "content": (
@@ -152,7 +180,6 @@ class LLMAdapter:
                     *[{"type": "image_url", "image_url": {"url": url}} for url in frames],
                 ] if frames else content},
             ],
-            response_format={"type": "json_object"},
         )
         receipt.capture(response)
         if response.choices and response.choices[0].finish_reason=="length":

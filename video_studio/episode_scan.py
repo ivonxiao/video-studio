@@ -102,12 +102,22 @@ class EpisodeScan(InventoryFields):
 
     @model_validator(mode="after")
     def require_timed_assets(self,info:ValidationInfo):
-        duration=(info.context or {}).get("duration_seconds")
+        context=info.context or {}
+        duration=context.get("duration_seconds")
         if duration is None:
             return self
         definitions,aliases=self.definitions()
         times=self.beat_times(duration,definitions,aliases)
         errors=[]
+        known_characters={asset["candidate"] for asset in context.get("catalog",[])
+                          if asset["kind"]=="characters"}
+        refers_to_character=any(item.key in known_characters for beat in self.beats
+                                if beat.seconds<duration for item in beat.visible)
+        if (context.get("known_character_appearance") or refers_to_character) and not any(
+            asset.kind=="characters" for asset in self.assets
+        ):
+            errors.append(dict(loc=("assets",),input=None,type=PydanticCustomError(
+                "missing_visible_characters","已有出场证据，请补充画面中可见的角色和造型")))
         seen=set()
         for index,asset in enumerate(self.assets):
             key=asset.evidence_key
@@ -127,6 +137,8 @@ class EpisodeScan(InventoryFields):
 
 
 PROMPT="""Identify the story-relevant characters, distinct costumes, sets and props in the supplied video.
+If a recognizable story-relevant person is visible, include their character and look in assets and
+record their appearances in beats. Reserve a character-free result for footage without such a person.
 In assets, describe each asset once. Use new: IDs for new assets and reuse a catalogue ID when appropriate.
 Use a character's name when the original story establishes it. Otherwise use a distinctive label based on
 what the clip shows. Avoid generic protagonist labels and invented names or narrative roles.
@@ -325,12 +337,17 @@ def video_pass(manager,run,folder,config,ask,stop=None):
             (folder/"inventory").mkdir(exist_ok=True)
             if agent.get("inventory_strategy")=="independent":
                 catalog=vi.scoped_catalog(agent,ep["id"],[start])
+            known_character_appearance=any(
+                start<=item["index"]<end and not item.get("uncertain")
+                and catalog.get(item["identity"],{}).get("kind")=="characters"
+                for item in agent.get("appearances",[]) if item["episode"]==ep["id"]
+            )
             with video_input(folder,ep,start,end,first,duration) as video:
                 try:
                     result=ask(config,PROMPT,{"episode":ep["position"],"market":run["country"],"language":run["locale"],
                         "brief":agent["brief"],"art_direction":run["art_direction"],
                         "catalog":[{k:a.get(k) for k in ("candidate","kind","parent","name")} for a in catalog.values()],
-                        "duration_seconds":duration},
+                        "duration_seconds":duration,"known_character_appearance":known_character_appearance},
                         [("待解析分集视频",video)],EpisodeScan)
                 except ModelFailure as exc:
                     exc.diagnostic["location"]=f"第 {ep['position']} 集，{first/media.FPS:.2f}–{first/media.FPS+duration:.2f} 秒"

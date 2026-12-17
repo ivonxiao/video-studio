@@ -37,7 +37,7 @@ def safe_text(value, secret):
     return ' '.join(value.split())[:400]
 
 
-def schema_details(exc,secret):
+def schema_details(exc,secret,*,limit=3):
     descriptions={"invalid_evidence_box":"证据框须为 0–1 范围内的 [x,y,宽,高]",
                   "missing_character_look":"角色缺少造型编号或名称",
                   "missing_asset_timestamp":"缺少视频范围内的出场秒数",
@@ -46,12 +46,17 @@ def schema_details(exc,secret):
                   "invalid_pending_target":"请选择同类资产，登记角色身份时须提供造型名称",
                   "invalid_pending_span":"出场区间须在视频范围内且结束晚于开始",
                   "json_invalid":"JSON 不完整或无法解析","missing":"缺少必填字段",
-                  "literal_error":"字段值不在允许范围内"}
+                  "literal_error":"字段值不在允许范围内","extra_forbidden":"删除未在 schema 中声明的字段",
+                  "missing_visible_characters":"已有出场证据，请补充画面中可见的角色和造型"}
     issues=[]
-    for error in exc.errors(include_input=False,include_url=False,include_context=False)[:3]:
+    for error in exc.errors(include_input=False,include_url=False,include_context=True)[:limit]:
         path=".".join(str(value) for value in error["loc"]) or "JSON"
         kind=error["type"]
-        issues.append(f"{safe_text(path,secret)}（{descriptions.get(kind,safe_text(kind,secret))}）")
+        description=descriptions.get(kind,safe_text(kind,secret))
+        length=(error.get("ctx") or {}).get("max_length")
+        if kind=="string_too_long" and isinstance(length,int):
+            description=f"string_too_long，最多 {length} 字符，请压缩描述"
+        issues.append(f"{safe_text(path,secret)}（{description}）")
     return "、".join(issues) or "模型输出未通过结构校验。"
 
 

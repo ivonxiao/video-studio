@@ -12,12 +12,12 @@ from openai.lib._parsing._responses import type_to_text_format_param
 from pydantic import Field, ValidationError, field_validator
 from . import visual_inventory
 from . import asset_discovery, asset_merge, render_media as media, storyboard
-from .llm import MODEL_READ_TIMEOUT_SECONDS
+from .llm import MODEL_READ_TIMEOUT_SECONDS, structured_chat
 from .llm_usage import SCHEMA_REPAIR_INSTRUCTION, request_with_retries
 from .domain import StrictModel
 from .inventory_fields import InventoryFields
 from .render_services import ServiceFailure, uri
-from .model_errors import ModelFailure, diagnostic, safe_text
+from .model_errors import ModelFailure, diagnostic, safe_text, schema_details
 
 LABELS = {"characters":"角色", "settings":"场景", "props":"道具"}
 BATCH = 12
@@ -283,9 +283,9 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
             content=[{"type":"text","text":query}]
             for title,picture in pictures:
                 content.extend([{"type":"text","text":title},part(picture,False)])
-            raw=client.chat.completions.create(model=config.model,**config.output_budget,messages=[
+            raw=structured_chat(client,config,schema,model=config.model,**config.output_budget,messages=[
                 {"role":"system","content":system+" Return JSON matching "+json.dumps(schema.model_json_schema())},
-                {"role":"user","content":content}],response_format={"type":"json_object"})
+                {"role":"user","content":content}])
             receipt.capture(raw)
             if not getattr(raw,"choices",None):
                 raise output_error("模型返回空结果","Chat Completions 响应缺少 choices。","请核对接口协议。",category="empty_output")
@@ -299,6 +299,8 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
             return schema.model_validate_json(choice.message.content,context=validation_context)
     except (OpenAIError,ValidationError,ValueError) as exc:
         failure=diagnostic(exc,config,stage,image_count)
+        if isinstance(exc,ValidationError):
+            failure.schema_feedback=schema_details(exc,config.api_key.get_secret_value(),limit=12)
         failure.diagnostic.update(videos=videos,token_limit=config.max_output_tokens)
         if receipt.values.get("request_id"):
             failure.diagnostic["request_id"]=receipt.values["request_id"]

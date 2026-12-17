@@ -389,9 +389,9 @@ def request_with_retries(config,stage,invoke,max_retries=2,*,retry_server=False,
                 sleep(1 if server_failures==1 else 2)
                 continue
             if isinstance(exc,ValidationError):
-                guidance=schema_details(exc,config.api_key.get_secret_value())
+                guidance=schema_details(exc,config.api_key.get_secret_value(),limit=12)
             elif diagnostic.get("category")=="schema_validation":
-                guidance=diagnostic["detail"]
+                guidance=getattr(exc,"schema_feedback",diagnostic["detail"])
             else:
                 raise
             validation_failures+=1

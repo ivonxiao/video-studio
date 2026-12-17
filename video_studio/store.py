@@ -184,5 +184,8 @@ class Store:
     def list_profiles(self):
         return self.models.list_profiles()
 
+    def delete_profile(self, key):
+        return self.models.delete_profile(key)
+
     def assign(self, edit):
         return self.models.assign(edit)

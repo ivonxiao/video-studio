@@ -147,6 +147,10 @@ def create_app():
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.delete("/api/llm/profiles/{profile_id}")
+    def delete_llm_profile(profile_id: UUID):
+        return settings_store().delete_profile(str(profile_id))
+
     @app.put("/api/llm/routing")
     def assign_model(edit: LLMRoutingEdit):
         try:

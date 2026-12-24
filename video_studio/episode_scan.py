@@ -38,6 +38,7 @@ class Beat(InventoryFields):
     end_seconds: float | None = Field(default=None,ge=0,allow_inf_nan=False)
     staging: str = Field(default="",max_length=240)
     visible: list[Visible]
+    visible_character_count: int | None = Field(ge=0)
     doubt: str = Field(default="",max_length=180)
 
 
@@ -118,6 +119,18 @@ class EpisodeScan(InventoryFields):
         ):
             errors.append(dict(loc=("assets",),input=None,type=PydanticCustomError(
                 "missing_visible_characters","已有出场证据，请补充画面中可见的角色和造型")))
+        for index,beat in enumerate(self.beats):
+            count=beat.visible_character_count
+            if count is None or beat.seconds>=duration:
+                continue
+            actors={asset.identity for item in beat.visible
+                    if (asset:=definitions.get(item.key) or definitions.get(aliases.get(item.key)))
+                    and asset.kind=="characters"}
+            if count!=len(actors):
+                errors.append(dict(loc=("beats",index,"visible"),input=None,type=PydanticCustomError(
+                    "beat_character_count_mismatch",
+                    "{seconds} 秒画面记录了 {count} 位角色，visible 关联了 {linked} 位独立角色。请核对该时刻并补齐角色、造型和出场，或修正人数",
+                    {"seconds":beat.seconds,"count":count,"linked":len(actors)})))
         seen=set()
         for index,asset in enumerate(self.assets):
             key=asset.evidence_key
@@ -136,9 +149,9 @@ class EpisodeScan(InventoryFields):
         return self
 
 
-PROMPT="""Identify the story-relevant characters, distinct costumes, sets and props in the supplied video.
-If a recognizable story-relevant person is visible, include their character and look in assets and
-record their appearances in beats. Reserve a character-free result for footage without such a person.
+PROMPT="""Review the supplied video in chronological order from its first frame through its ending. Identify story-relevant characters, distinct costumes, sets and props.
+Check the opening, every change in the visible cast, and the closing. Include each identifiable on-screen participant who acts, is acted upon, or visibly reacts in the foreground. Include a silent or unnamed participant and a person who appears only briefly, even if they leave or are partially occluded. An incidental background crowd need not be catalogued person by person.
+For each included person, create an identity and a look in assets and cite that look in beats.visible when the person appears. An actor mentioned only as someone's opponent, customer, or companion in staging still needs their own entry if visibly present. Use a provisional descriptive ID for a clearly distinct person whose name is unknown. Use null for an uncertain box and uncertain for unresolved identity or wardrobe; keep the visible evidence.
 In assets, describe each asset once. Use new: IDs for new assets and reuse a catalogue ID when appropriate.
 Use a character's name when the original story establishes it. Otherwise use a distinctive label based on
 what the clip shows. Avoid generic protagonist labels and invented names or narrative roles.
@@ -149,7 +162,8 @@ description, or a resemblance alone is insufficient. Use the same established id
 and wardrobe changes. Use null when the name is unknown.
 For every character entry give the character identity ID, distinct look ID and a descriptive look name. Preserve clues and inscriptions.
 For each character give identity_design with the supported age range, occupation and narrative role, separately from clothing. Do not invent source observations.
-In beats, describe the timeline of significant appearances and changes in wardrobe, action or ownership.
+Return beats in ascending time order. Start a separate beat when a participant enters or leaves, or when there is a meaningful change in wardrobe, action or ownership. Give short appearances their own beat instead of folding them into a later shot.
+At each beat's seconds, count the distinct visible story-relevant people before matching them to asset IDs. Set visible_character_count to that number, including zero for a beat with no such person. Use null only if the frame does not support a reliable count. Each counted person must have a separate character identity in assets and a corresponding look ID in this beat's visible list. Count people rather than costume IDs. Do not include off-screen participants or background-only extras in that count.
 Give seconds relative to the start of the supplied video at a moment the referenced assets are actually visible.
 When the same listed assets stay continuously visible, also give end_seconds. For a brief appearance use null.
 For each visible item cite the look ID for a character or identity ID for a set or prop.

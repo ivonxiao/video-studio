@@ -11,7 +11,7 @@ from . import storyboard
 from .llm_usage import check_run_active
 from .localized_art import prepare_asset_designs
 from .photo_props import is_photo
-from .render_services import ImageRejected, ServiceFailure
+from .render_services import ImageRejected, ServiceFailure, SubmissionFailure
 
 
 IMAGE_CONCURRENCY = 3
@@ -85,9 +85,10 @@ class ImageWork:
             self.save(self.run)
 
     def render_pending(self, items):
-        from .productions import ProductionStopped, UnknownSubmission
+        from .productions import ProductionStopped
 
-        active = set()
+        active = {}
+        failures = []
 
         def collect(*, block=False):
             if not active:
@@ -97,12 +98,21 @@ class ImageWork:
                 with self.unlocked():
                     done, _ = wait(active, return_when=FIRST_COMPLETED)
             for job in done:
-                active.remove(job)
-                job.result()
+                item=active.pop(job)
+                try:
+                    job.result()
+                except (SubmissionFailure,ImageRejected) as error:
+                    if isinstance(error,ImageRejected) and error.diagnostic.get("http_status") not in {408,504}:
+                        raise
+                    item["redraw_error"]=str(error)
+                    if isinstance(error,ImageRejected):
+                        item["redraw_failure"]=error.diagnostic
+                    self.save(self.run)
+                    failures.append(str(error))
 
         def submit(item):
             collect(block=len(active) >= IMAGE_CONCURRENCY)
-            active.add(self.submit(item, prepare=is_photo(item)))
+            active[self.submit(item,prepare=is_photo(item))]=item
 
         with self.lock:
             try:
@@ -121,13 +131,14 @@ class ImageWork:
                 with self.unlocked():
                     wait(active)
                 problems = [error, *(job.exception() for job in active if not job.cancelled())]
-                for kind in (UnknownSubmission, ProductionStopped):
-                    if problem := next((e for e in problems if isinstance(e, kind)), None):
-                        raise problem
+                if problem:=next((e for e in problems if isinstance(e,ProductionStopped)),None):
+                    raise problem
                 raise
+            if failures:
+                raise SubmissionFailure(failures[0])
 
     def redraw_checkpoint(self, active, finished):
-        from .productions import ProductionStopped, UnknownSubmission
+        from .productions import ProductionStopped
 
         run=self.run
         redraw=run["image_redraw"]
@@ -139,9 +150,6 @@ class ImageWork:
             stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(run["id"],)).fetchone())
             changed=bool(finished)
             for item,error in finished:
-                if isinstance(error,UnknownSubmission) or item.get("submitting"):
-                    item["_image_uncertain"]=True
-                    continue
                 items.remove(item)
                 if error is None:
                     redraw["published"]=True
@@ -160,15 +168,14 @@ class ImageWork:
                 failure=error.diagnostic if isinstance(error,ImageRejected) else None
                 storyboard.finish_redraw_item(run,item,message,failure,cancelled=cancelled)
 
-            uncertain=any(item.get("_image_uncertain") for item in items)
             if stopping:
-                cancelled=[item for item in items if item["id"] not in active and not item.get("submitting")]
+                cancelled=[item for item in items if item["id"] not in active]
                 for item in (*cancelled,*queue):
                     storyboard.finish_redraw_item(run,item,"已中止图片重绘。",cancelled=True)
                 items=[item for item in items if item not in cancelled]
                 changed=changed or bool(cancelled or queue)
                 queue.clear()
-            elif not uncertain:
+            else:
                 free=max(0,IMAGE_CONCURRENCY-len(items))
                 if free and queue:
                     items.extend(queue[:free])
@@ -190,14 +197,9 @@ class ImageWork:
                 return []
 
             redraw["item"],*redraw["workers"]=items
-            if not active and (uncertain or stopping):
-                run.update(state="uncertain",note="有图片请求未返回结果，请核对供应商记录后继续。")
-                self.manager.write(conn,run)
-                conn.execute("DELETE FROM production_stop_requests WHERE run_id=?",(run["id"],))
-                return []
             if changed:
                 self.manager.write(conn,run)
-            return [item for item in items if not (stopping or uncertain) and item["id"] not in active]
+            return [item for item in items if not stopping and item["id"] not in active]
 
     def render_redraws(self):
         active={}

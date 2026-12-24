@@ -10,7 +10,7 @@ from openai import APIStatusError
 from pydantic import ValidationError
 
 from .model_errors import ModelFailure, schema_details
-from .media_usage import MediaPrice, cached_input_tokens, input_output_cost, seedance_output_token_usage
+from .media_usage import MediaPrice, cached_input_tokens, input_output_cost, number, seedance_output_token_usage
 
 run_scope = ContextVar("model_run", default=None)
 project_scope = ContextVar("model_project", default=(None, None))
@@ -42,7 +42,18 @@ MEDIA_COLUMNS = {
 TOKEN_RATES = ("input_rate","cached_input_rate","output_rate")
 
 
-def text_token_cost(inputs, cached, outputs, input_rate, cached_rate, output_rate):
+def preferred_token_count(*values):
+    positive=number(*(value for value in values if value!=0),integer=True)
+    return positive if positive is not None else number(*values,integer=True)
+
+
+def missing_token_split(inputs, outputs, total):
+    return bool(total and total>0 and not (inputs or outputs))
+
+
+def text_token_cost(inputs, cached, outputs, input_rate, cached_rate, output_rate, *, total=None):
+    if missing_token_split(inputs,outputs,total):
+        return None
     if inputs is None and cached is None and outputs is None:
         return None
     # Prompt tokens include cache hits. If only cache hits are reported, count those inputs.
@@ -82,6 +93,11 @@ class Ledger:
         conn.execute("CREATE INDEX IF NOT EXISTS llm_calls_video_task ON llm_calls(run_id,model_key,task_id)")
         conn.execute("CREATE TABLE IF NOT EXISTS media_model_pricing(model_key TEXT PRIMARY KEY, document TEXT NOT NULL)")
         conn.execute("UPDATE llm_calls SET kind='text' WHERE kind='translation'")
+        # Earlier receipts could record placeholder zero counts alongside a valid total.
+        conn.execute("""UPDATE llm_calls SET input_tokens=NULL,output_tokens=NULL,
+            cost=CASE WHEN cost=0 THEN NULL ELSE cost END,
+            price_source=CASE WHEN cost=0 THEN NULL ELSE price_source END
+            WHERE kind='text' AND total_tokens>0 AND input_tokens=0 AND output_tokens=0""")
 
     def backfill_projects(self, runs):
         if runs:
@@ -250,7 +266,7 @@ class Ledger:
                 values={name:rate if rate is not None else profile[name] for name,rate in values.items()}
                 currency=profile["currency"]
         cost=text_token_cost(row["input_tokens"],row["cached_tokens"],row["output_tokens"],
-                               *(values[name] for name in TOKEN_RATES))
+                               *(values[name] for name in TOKEN_RATES),total=row["total_tokens"])
         return dict(values,currency=currency,cost=cost)
 
     def report_costs(self, page, size, kind=None, run_id=None, project_id=None, *, text_profiles=()):
@@ -301,17 +317,26 @@ class Receipt:
             finish_reason=getattr(choice,"finish_reason",None) or getattr(getattr(response,"incomplete_details",None),"reason",None)
                           or getattr(response,"status",None))
         if u:
-            inputs=getattr(u,"input_tokens",getattr(u,"prompt_tokens",None))
-            outputs=getattr(u,"output_tokens",getattr(u,"completion_tokens",None))
-            total=getattr(u,"total_tokens",None)
-            cached=cached_input_tokens(u)
-            if inputs is not None and outputs is not None:
-                if total is None:total=inputs+outputs
+            chat=self.config.protocol=="chat_completions"
+            inputs_fields=("prompt_tokens","input_tokens") if chat else ("input_tokens","prompt_tokens")
+            outputs_fields=("completion_tokens","output_tokens") if chat else ("output_tokens","completion_tokens")
+            inputs=preferred_token_count(*(getattr(u,key,None) for key in inputs_fields))
+            outputs=preferred_token_count(*(getattr(u,key,None) for key in outputs_fields))
+            detail_inputs=[getattr(u,key+"_details",None) for key in inputs_fields]
+            detail_outputs=[getattr(u,key+"_details",None) for key in outputs_fields]
+            total=number(getattr(u,"total_tokens",None),integer=True)
+            cached=cached_input_tokens(u,prefer_prompt=chat)
+            if missing_token_split(inputs,outputs,total):
+                inputs=outputs=None
+            if total is None and inputs is not None and outputs is not None:
+                total=inputs+outputs
             self.values["cost"]=text_token_cost(inputs,cached,outputs,self.config.input_rate,
-                                                self.config.cached_input_rate,self.config.output_rate)
+                                                self.config.cached_input_rate,self.config.output_rate,total=total)
             self.values.update(input_tokens=inputs,output_tokens=outputs,total_tokens=total,
                 cached_tokens=cached,
-                reasoning_tokens=getattr(getattr(u,"output_tokens_details",getattr(u,"completion_tokens_details",None)),"reasoning_tokens",None))
+                input_text_tokens=number(*(getattr(details,"text_tokens",None) for details in detail_inputs),integer=True),
+                input_image_tokens=number(*(getattr(details,"image_tokens",None) for details in detail_inputs),integer=True),
+                reasoning_tokens=number(*(getattr(details,"reasoning_tokens",None) for details in detail_outputs),integer=True))
         return response
 
 
@@ -341,9 +366,9 @@ def tracked(config,stage):
 
 
 
-SCHEMA_REPAIR_INSTRUCTION = (
-    "\nIf previous_schema_validation is supplied, treat it as field diagnostics. "
-    "Correct the indicated fields and return a complete object matching the schema using the provided evidence."
+TEXT_REPAIR_INSTRUCTION = (
+    "\nIf previous_text_issue is supplied, correct the indicated fields using the provided evidence "
+    "and return the complete result in the requested plain-text format."
 )
 
 

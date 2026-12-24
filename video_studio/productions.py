@@ -20,10 +20,11 @@ from fastapi import APIRouter, Body, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import Field, SecretStr
 
-from . import render_media as media, storyboard, native_av, director, source_shots, segment_versions, video_work
+from . import render_media as media, storyboard, native_av, director, source_shots, segment_versions, video_work, h3_segment
 from .continuity import ShotReview
 from .local_models import LocalModels
 from .model_errors import ModelFailure
+from .model_text import ModelTextError
 from .object_storage import analysis_video_urls, delete_analysis_videos
 from .store import Store, NotFound
 from . import production_restart, story_context, video_prompt, character_names, character_review, character_recheck, asset_merge
@@ -36,13 +37,12 @@ from .domain import StrictModel
 from .projects import ProjectStore
 from .video_models import MODELS, MODEL_OPTIONS, VideoFamily
 from .render_services import (MEDIA_SERVICES, DEFAULT_VIDEO_CONCURRENCY, MAX_VIDEO_CONCURRENCY, ImageRejected,
-                              MediaEdit, MediaProfile, MediaServices, Rejected, ServiceFailure, VideoGenerationSettings,
-                              image_type)
+                              MediaEdit, MediaProfile, MediaServices, ServiceFailure, SubmissionFailure,
+                              VideoGenerationSettings, image_type)
 
 
 class Resume(StrictModel):
-    task_id: str | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,160}$")
-    resubmit: bool = False
+    pass
 
 
 class VideoSelection(StrictModel):
@@ -95,9 +95,11 @@ class ShotReferenceEdit(StrictModel):
     asset_ids: list[UUID] | None = Field(max_length=30)
 
 
-def can_edit_segment(run,job):
+def can_edit_segment(run,ep,job):
+    generating=run["state"] in {"queued","running"} and (video_work.manual(run) or video_work.bulk(run))
     return (run.get("pipeline")=="native_av" and run["board"]["released"]
-            and bool(job.get("prompt")) and production_restart.idle(run)
+            and bool(job.get("prompt")) and (production_restart.idle(run) or generating)
+            and not video_work.segment_in_use(run,ep,job)
             and not job.get("submitting") and (not job.get("task") or job.get("done")))
 
 
@@ -166,10 +168,6 @@ def sync_prompt_references(run,ep,job,prompt):
         keys=[key for key in current if key in desired]+[key for key in desired if key not in current]
         if keys!=current:
             set_shot_references(run,ep,job,shot,keys)
-
-
-class UnknownSubmission(ServiceFailure):
-    pass
 
 
 class ProductionStopped(Exception):
@@ -251,11 +249,22 @@ class Production:
                                     migrated=True
                                 if job.get("prompt") and not job.get("submitting") and (not job.get("task") or job.get("done")):
                                     target=run if can_rewrite else None
+                                    if run["video_family"]=="minimax-h3" and (segment:=job.get("h3_segment_draft")):
+                                        tagged=video_prompt.h3_dialogue_only(h3_segment.normalize_subject_labels(segment["prompt"]))
+                                        if tagged!=segment["prompt"]:
+                                            job["h3_segment_draft"]=dict(segment,prompt=tagged)
+                                            migrated=True
                                     prompt=native_av.final_video_prompt(job["prompt"],target=target)
+                                    if run["video_family"]=="minimax-h3" and h3_segment.is_prompt(prompt):
+                                        entries=(job.get("h3_segment_draft") or {}).get("inputs",{}).get("references",[])
+                                        prompt=native_av.direct_h3_submission(run,prompt,entries)
                                     stale=bool(dialogue and job.get("prompt_format")!=native_av.VIDEO_PROMPT_FORMAT)
-                                    if stale:
+                                    slot=native_av.prompt_slot(run["video_family"],job)
+                                    stale_h3=bool(dialogue and refresh_drafts and run["video_family"]=="minimax-h3"
+                                                  and slot not in ep.get("prompt_edits",{})
+                                                  and job.get("h3_preview_format")!=native_av.H3_PREVIEW_FORMAT)
+                                    if stale or stale_h3:
                                         try:
-                                            slot=native_av.prompt_slot(run["video_family"],job)
                                             saved_edit=job.get("done") and slot in ep.get("prompt_edits",{})
                                             images=board.get("images",{})
                                             has_props=saved_edit and any(images.get(key,{}).get("kind")=="props"
@@ -263,6 +272,8 @@ class Production:
                                             if not saved_edit or has_props:
                                                 prompt,_=native_av.job_request(run,ep,folder,job,i,dialogue[i],preview=True,gateway=gateway)
                                                 job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+                                                if stale_h3:
+                                                    job["h3_preview_format"]=native_av.H3_PREVIEW_FORMAT
                                                 migrated=True
                                         except (ServiceFailure,KeyError,ValueError):
                                             # Old records can be missing render inputs. Keep their saved history available.
@@ -375,7 +386,7 @@ class Production:
     def storyboard_needs_preparation(run):
         return (run.get("storyboard_format")!=native_av.STORYBOARD_FORMAT or
                 any(not ep.get("jobs") or native_av.dialogue_issues(ep) or
-                    any(source_shots.needs_reading(clip) for clip in ep.get("clips",[]))
+                    any(source_shots.needs_reading(clip,run.get("video_family")) for clip in ep.get("clips",[]))
                     for ep in run["episodes"]))
 
     def command(self,pid,rid,cmd):
@@ -757,6 +768,7 @@ class Production:
         presets=[]
         for row in rows:
             fields=json.loads(row["document"])
+            fields.pop("h3_motion_mode",None)
             presets.append(dict(id=row["id"],kind=row["kind"],name=row["name"],configured=bool(row["configured"]),
                                 settings=fields,cost_model=media_presets.asset_cost_model(row["kind"],fields)))
         return presets
@@ -1039,10 +1051,14 @@ class Production:
         finished=run.pop("_finished_redraw",False)
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row=conn.execute("SELECT json_extract(document,'$.segment_queue') FROM productions WHERE id=?",(run["id"],)).fetchone()
+            row=conn.execute("""SELECT json_extract(document,'$.segment_queue'),
+                             json_extract(document,'$.segment_draft_revision') FROM productions WHERE id=?""",
+                             (run["id"],)).fetchone()
             queue=json.loads(row[0]) if row and row[0] else []
+            if row:
+                video_work.merge_draft_edits(conn,run,row[1])
             stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(run["id"],)).fetchone())
-            if stopping and run["state"] in {"cancelled","uncertain"}:
+            if stopping and run["state"]=="cancelled":
                 queue.clear()
             if queue and run["state"] in {"storyboard_review","review","final_review","completed"}:
                 run.update(segment_mode=True,segment_return_state=run["state"],state="queued",note="正在处理已排队的分段")
@@ -1073,12 +1089,21 @@ class Production:
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run=self.read(conn,run_id,project_id)
-            if run["state"]=="cancelled":
-                return self.public(run)
-            storyboard.require(run.get("pipeline")=="native_av" and run["state"] in {"queued","running"},
-                               "当前任务已结束，无需中止")
-            conn.execute("INSERT OR IGNORE INTO production_stop_requests VALUES (?)",(run_id,))
-        return self.public(run,stop_requested=True)
+            if run["state"]!="cancelled":
+                storyboard.require(run.get("pipeline")=="native_av" and run["state"] in {"queued","running"},
+                                   "当前任务已结束，无需中止")
+                conn.execute("INSERT OR IGNORE INTO production_stop_requests VALUES (?)",(run_id,))
+                return self.public(run,stop_requested=True,connection=conn)
+            if not video_work.manual(run):
+                return self.public(run,connection=conn)
+        stop_failed=video_work.cancel_manual_provider_tasks(self,run)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current=self.read(conn,run_id,project_id)
+            if current["state"]=="cancelled" and video_work.manual(current):
+                video_work.abandon_manual(current,stop_failed)
+                self.write(conn,current)
+            return self.public(current,connection=conn)
 
     def start(self, project_id, commission=None):
         commission=commission or director.Commission()
@@ -1136,28 +1161,8 @@ class Production:
                 raise HTTPException(409, "请先完成分镜一致性复核")
             if run["state"] == "unsupported":
                 raise HTTPException(409, "请保存支持配音的目标语言，然后开始新版本")
-            if run["state"] == "uncertain":
-                if bool(options.task_id) == bool(options.resubmit):
-                    raise HTTPException(409, "请填入已创建的视频任务 ID，或明确确认重新提交")
-                if video_work.manual(run):
-                    items=[segment_versions.locate(run,req["episode"],req["start"])[2]
-                           for req in video_work.requests(run) if req.get("status")=="uncertain" or not req.get("status")]
-                else:
-                    items = list(run.get("board", {}).get("images", {}).values()) + [c for ep in run["episodes"] for c in ep.get("clips", [])]
-                    items += [j for ep in run["episodes"] for j in ep.get("jobs",[])]
-                items=storyboard.redraw_items(run)+items
-                submitting=[item for item in items if item.get("submitting")]
-                clip=submitting[0]
-                receipt=clip["submitting"]
-                if options.task_id and receipt=="image_task":raise HTTPException(409,"同步图片接口需要核对后重新提交")
-                if options.task_id:
-                    clip.pop("submitting")
-                    clip[receipt if receipt in ("image_task","guide_task") else "task"] = str(options.task_id)
-                else:
-                    for item in submitting if receipt=="image_task" else [clip]:
-                        if item.get("submitting")==receipt:
-                            item.pop("submitting")
-                            item.pop("_image_uncertain",None)
+            if run["state"]=="cancelled" and video_work.manual(run):
+                raise HTTPException(409,"本批分段生成已中止，请重新发起生成。")
             if video_work.manual(run):
                 video_work.resume_manual(run)
             elif video_work.bulk(run):
@@ -1170,6 +1175,62 @@ class Production:
         self.launch(run_id, project_id)
         return self.public(run)
 
+    @staticmethod
+    def recover_uncertain(run):
+        """Close submissions left in the old reconciliation state without resending them."""
+        video_error="上次视频生成请求未完成。可以重新生成。"
+        image_error="上次图片生成请求未完成。可以重新生成。"
+        run.update(state="failed",note="上次生成请求未完成。可以重新生成。",missing=[])
+        interrupted_jobs=set()
+        for ep in run["episodes"]:
+            for job in ep.get("jobs",[]):
+                if job.pop("submitting",None) and not job.get("task"):
+                    job.update(generation_phase=None,segment_error=video_error)
+                    interrupted_jobs.add((ep["id"],job["start"]))
+            for clip in ep.get("clips",[]):
+                clip.pop("submitting",None)
+                for part in clip.get("parts",[]):
+                    part.pop("submitting",None)
+        for item in (run.get("board") or {}).get("images",{}).values():
+            if item.pop("submitting",None):
+                item["redraw_error"]=image_error
+
+        if redraw:=run.get("image_redraw"):
+            pending=[]
+            for item in storyboard.redraw_items(run):
+                interrupted=item.pop("submitting",None)
+                if item.pop("_image_uncertain",False) or interrupted:
+                    storyboard.finish_redraw_item(run,item,image_error)
+                else:
+                    pending.append(item)
+            if pending:
+                redraw["item"],*redraw["workers"]=pending
+                run["state"]="queued"
+            else:
+                run.pop("image_redraw")
+                run.update(state=redraw["state"],note=redraw["note"],missing=redraw["missing"])
+                if run.get("redraw_queue"):
+                    storyboard.start_redraw(run,run["redraw_queue"].pop(0))
+            return
+
+        if video_work.manual(run):
+            active=video_work.requests(run)
+            for req in active[:]:
+                if req.get("status")!="uncertain" and (req["episode"],req["start"]) not in interrupted_jobs:
+                    continue
+                _,_,job=segment_versions.locate(run,req["episode"],req["start"])
+                job["segment_error"]=video_error
+                if job.get("task"):
+                    req["status"]="failed"
+                else:
+                    active.remove(req)
+            run["segment_workers"]=active
+            run.pop("segment_request",None)
+            if run.get("segment_queue") or any(req.get("status","waiting")=="waiting" for req in active):
+                run["state"]="queued"
+            elif not active:
+                video_work.finish_manual(run)
+
     def recover(self):
         for trash in self.store.trash.glob("*"):
             try:
@@ -1180,6 +1241,12 @@ class Production:
             except (OSError, sqlite3.Error):
                 logging.exception("Recovering project deletion %s failed", trash.name)
         with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT document FROM productions WHERE state='uncertain'").fetchall():
+                run=json.loads(row[0])
+                self.recover_uncertain(run)
+                self.write(conn,run)
+                conn.execute("DELETE FROM production_stop_requests WHERE run_id=?",(run["id"],))
             rows = conn.execute("SELECT id, project_id FROM productions WHERE state IN ('running','queued')").fetchall()
         for row in rows:
             self.launch(*row)
@@ -1364,18 +1431,12 @@ class Production:
                     pending=[item for item in pending if item["id"] in selected]
                 if pending:
                     run.pop("image_failure",None)
-                    image_provider=run.get("image_profile",{}).get("image_provider",profile.image_provider)
-                    key="ark" if image_provider=="seedream" else "openai"
-                    if run.get("image_profile"):
-                        if getattr(current,key+"_base")!=run["image_profile"][key+"_base"]:
-                            raise ServiceFailure("请恢复此版本定稿时使用的图片接口地址")
-                        profile=profile.model_copy(update=run["image_profile"])
-                    if not keys.get(key) or not profile.image_model():raise native_av.MissingServices("image")
-                    run["image_profile"]={k:getattr(profile,k) for k in ("image_provider",key+"_base",
-                        "seedream_model" if key=="ark" else "gpt_image_model")}
+                    image_profile,service=media_presets.snapshot(current,"image")
+                    if not keys.get(service) or not current.image_model():raise native_av.MissingServices("image")
+                    run["image_profile"]=image_profile
                     run["asset_image_batch"]=True
                     self.save(run)
-                    with ImageWork(self,run,directory,self.media_services(profile,keys)) as images:
+                    with ImageWork(self,run,directory,self.media_services(current,keys)) as images:
                         images.render_pending(pending)
                     check_run_active()
                 run.pop("redraw_batch_ids",None)
@@ -1393,14 +1454,20 @@ class Production:
                 character_names.prepare(self,run,self.model_config(),director.ask)
                 if all(not ep["audio"] for ep in run["episodes"]):
                     run["character_names_applied"]=True
-                source_shots.prepare(self,run,directory,self.model_config("storyboard"),director.ask)
+                config=self.model_config("storyboard")
+                sample_fps=self.store.get(run["project_id"])["storyboard_sample_fps"]
+                source_shots.prepare(self,run,directory,config,director.ask,sample_fps=sample_fps)
                 if production_restart.has_video_results(run):
                     native_av.refresh_jobs(run,{ep["id"] for ep in run["episodes"] if not ep.get("jobs")})
                 elif any(
                     "confirmed_asset_ids" in clip for ep in run["episodes"] for clip in ep["clips"]
                 ):
                     native_av.refresh_jobs(run)
-                native_av.prepare_storyboard(run,directory,gateway=profile.uses_seedance_asset_library())
+                def analyze_segment(ep,job,i,cues):
+                    native_av.analyze_h3_segment(run,ep,directory/ep["id"],job,i,cues,config,director.ask,
+                                                 sample_fps=sample_fps)
+                native_av.prepare_storyboard(run,directory,gateway=profile.uses_seedance_asset_library(),
+                                             analyze_segment=analyze_segment if run["video_family"]=="minimax-h3" else None)
                 self.save(run)
                 return
             profile=profile.for_video_task(run.get("video_profile"))
@@ -1431,23 +1498,17 @@ class Production:
             if run.get("character_auto_pending"):
                 self.finish_character_automation(run)
                 return
-            items=list((run.get("board") or {}).get("images",{}).values())
-            items.extend(job for ep in run["episodes"] for job in ep.get("jobs",[]))
-            items.extend(clip for ep in run["episodes"] for clip in ep.get("clips",[]))
-            if redraw := run.get("image_redraw"):
-                items.append(redraw["item"])
-            if any(item.get("submitting") for item in items):
-                run.update(state="uncertain",note="已停止后续制作，请核对正在提交的任务。",missing=[])
-            else:
-                if run.get("evidence_reparse"):
-                    self.finish_evidence_reparse(run,error="已中止重新解析。")
-                if run.get("image_redraw"):
-                    storyboard.finish_redraw(run,error="本次重新转绘已中止。",cancelled=True)
-                run.update(state="cancelled",note="制作已中止，已保存的进度可以继续。",missing=[])
+            if run.get("evidence_reparse"):
+                self.finish_evidence_reparse(run,error="已中止重新解析。")
+            if run.get("image_redraw"):
+                storyboard.finish_redraw(run,error="本次重新转绘已中止。",cancelled=True)
+            run.update(state="cancelled",note="制作已中止，已保存的进度可以继续。",missing=[])
         except native_av.MissingServices as exc:
             run.update(state="needs_services",missing=exc.names,note=str(exc))
-        except UnknownSubmission as exc:
-            run.update(state="uncertain", note=str(exc))
+        except SubmissionFailure as exc:
+            run.update(state="failed",note=str(exc))
+            if run.pop("asset_image_batch",False):
+                run["_finished_redraw"]=True
         except ModelFailure as exc:
             run.update(state="failed",note=str(exc),model_failure=exc.diagnostic)
         except ImageRejected as exc:
@@ -1465,7 +1526,7 @@ class Production:
         except Exception:
             logging.exception("Production %s interrupted", run["id"])
             run.update(state="failed", note="制作中断，已保存进度，可从此处重试。")
-        if run.get("image_redraw") and run["state"]!="uncertain":
+        if run.get("image_redraw"):
             storyboard.finish_redraw(run, error=run["note"])
         if run.get("evidence_reparse"):
             self.finish_evidence_reparse(run,error=run["note"])
@@ -1480,16 +1541,18 @@ class Production:
         save(run)
         try:
             clip[field] = submit()
-        except (Rejected, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            clip.pop("submitting")
+        except (ServiceFailure, ProductionStopped):
             raise
-        except httpx.ReadTimeout as exc:
-            stage="视频" if field=="task" else "图像"
-            raise UnknownSubmission(f"等待{stage}接口响应超时，未收到任务编号。请核对供应商是否受理。") from exc
-        except Exception as exc:
-            raise UnknownSubmission("供应商未确认受理，请核对控制台的图像或视频任务后继续。") from exc
-        clip.pop("submitting")
-        save(run)
+        except httpx.TimeoutException as exc:
+            stage="图片" if field=="image_task" else "视频"
+            raise SubmissionFailure(f"{stage}生成请求超时。可以重新生成。") from exc
+        except httpx.HTTPError as exc:
+            raise SubmissionFailure("生成请求的网络连接中断。可以重新生成。") from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SubmissionFailure("生成服务返回的提交结果无法读取。可以重新生成。") from exc
+        finally:
+            clip.pop("submitting")
+            save(run)
 
     def assembled_episode(self,run,episode):
         return (episode.get("generation") and episode.get("jobs") and
@@ -1693,7 +1756,7 @@ class Production:
         image_items=[*redraw_items,*images.values()]
         result["asset_image_batch"]=bool(run.get("asset_image_batch") and run["state"] in {"queued","running"})
         result["active_redraw_ids"]=[item["id"] for item in redraw_items]
-        if run["state"] in {"running","uncertain"}:
+        if run["state"]=="running":
             generating=[item["id"] for item in image_items if item.get("submitting")=="image_task"]
             result["generating_asset_ids"]=list(dict.fromkeys(generating))
             result["generating_asset_id"]=next(iter(generating),None)
@@ -1800,18 +1863,36 @@ class Production:
                     return native_av.reference_entries(run,ep,self.root/run["id"]/ep["id"],job,index,gateway=gateway)
                 except ServiceFailure:
                     return []
-            item["jobs"]=[dict(**{k:j[k] for k in ("start","frames","duration","shots")},prompt=j.get("prompt"),
+            def prompt_view(job,index,lines,entries):
+                text=job.get("prompt")
+                if not text or run["video_family"]!="minimax-h3":
+                    return text
+                folder=self.root/run["id"]/ep["id"]
+                try:
+                    text,_=native_av.job_request(run,ep,folder,job,index,lines,preview=True,gateway=gateway)
+                except (ServiceFailure,KeyError,ValueError):
+                    return text
+                prompt_references=entries
+                if not prompt_references:
+                    try:
+                        prompt_references=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
+                    except (ServiceFailure,KeyError,ValueError):
+                        pass
+                return native_av.submission_prompt(run,ep,job,text,prompt_references)
+
+            item["jobs"]=[dict(**{k:j[k] for k in ("start","frames","duration","shots")},prompt=prompt_view(j,i,lines,entries),
                                needs_video_generation=not j.get("done"),video_task_submitted=bool(j.get("task") and not j.get("done")),
-                               asset_ids=native_av.job_assets(run,ep,j),reference_images=references(j,i),
-                               can_edit_references=bool(not stop_requested and can_edit_segment(run,j)),
+                               asset_ids=native_av.job_assets(run,ep,j),reference_images=entries,
+                               can_edit_references=bool(not stop_requested and can_edit_segment(run,ep,j)),
                                video_status=video_status(j),
                                video_assets=native_av.video_assets(run,ep,j),
                                prompt_edited=native_av.prompt_slot(run["video_family"],j) in ep.get("prompt_edits",{}),
                                versions=segment_versions.history(run,ep,j),segment_error=j.get("segment_error"),source_shots=shot_details(j,lines),dialogue=lines)
-                          for i,(j,lines) in enumerate(zip(ep.get("jobs",[]),dialogue))]
+                          for i,(j,lines) in enumerate(zip(ep.get("jobs",[]),dialogue))
+                          for entries in [references(j,i)]]
             item["clips"] = [{"start": c["start"] / media.FPS, "end": (c["start"] + c["frames"]) / media.FPS,
                               "video_jobs": sum(j["shots"][0]==n for j in ep.get("jobs",[])),
-                              "attempts": c.get("attempts",[]), "audit": c.get("audit"), "keyframe": c.get("keyframe"), "approval": c.get("approval"), "correction": c.get("correction"), "done": bool(c.get("done")), "uncertain": bool(c.get("submitting"))}
+                              "attempts": c.get("attempts",[]), "audit": c.get("audit"), "keyframe": c.get("keyframe"), "approval": c.get("approval"), "correction": c.get("correction"), "done": bool(c.get("done"))}
                              for n,c in enumerate(ep.get("clips", []))]
             result["episodes"].append(item)
         return result
@@ -2000,19 +2081,23 @@ def production_router(store,manager=None):
         storyboard.require(owner,"这句台词还未分配到分段")
         job,group,position=owner
         def check_revision(current):
-            storyboard.require(can_edit_segment(current,job) and not video_work.manual(current)
+            current_ep,_,current_job=segment_versions.locate(current,episode_id,job["start"])
+            storyboard.require(production_restart.idle(current) and can_edit_segment(current,current_ep,current_job)
+                               and not video_work.manual(current)
                                and current["board"]["revision"]==body.revision,
                                "分镜已更新，请刷新后重试")
         check_revision(run)
         slot=native_av.prompt_slot(run["video_family"],job)
         prompts=ep.get("prompt_edits",{})
         if slot in prompts:
-            quotes=video_prompt.spoken_quotes(prompts[slot])
-            storyboard.require(len(quotes)==len(group),"请在编辑提示词中把本段对白逐句写在引号内")
+            h3=run["video_family"]=="minimax-h3"
+            quotes=video_prompt.spoken_quotes(prompts[slot],h3=h3,texts=tuple(line["text"] for line in group))
+            storyboard.require(len(quotes)==len(group),"请核对提示词中的 <d> 台词标记" if h3 else
+                               "请在编辑提示词中把本段对白逐句写在引号内")
             revised=video_prompt.replace_spoken_quote(prompts[slot],quotes[position],value)
             storyboard.require(revised is not None,"台词包含分隔引号，请在编辑提示词中调整")
             prompts[slot]=revised
-            native_av.sync_prompt_dialogue(revised,group)
+            native_av.sync_prompt_dialogue(revised,group,h3=h3)
         cue.setdefault("before_speech_fit",cue["text"])
         cue["text"]=value
         native_av.prepare_episode_prompts(run,ep,manager.root/str(run_id),gateway=profile.uses_seedance_asset_library())
@@ -2037,11 +2122,81 @@ def production_router(store,manager=None):
     def prompt_context(conn,project_id,run_id,episode_id,start,revision=None):
         run=manager.read(conn,str(run_id),str(project_id))
         ep,index,job=segment_versions.locate(run,episode_id,start)
-        storyboard.require(can_edit_segment(run,job) and (revision is None or run["board"]["revision"]==revision)
+        storyboard.require(can_edit_segment(run,ep,job) and (revision is None or run["board"]["revision"]==revision)
                            and not conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
                                                 (str(run_id),)).fetchone(),
                            "分镜或生成任务已更新，请刷新后查看")
         return run,ep,index,job
+
+    @router.post(path + "/{run_id}/episodes/{episode_id}/jobs/{start}/reparse-storyboard")
+    def reparse_segment_storyboard(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,
+                                   revision:int=Body(embed=True,ge=0)):
+        with store.connect() as conn:
+            run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,revision)
+        indices=set(job["shots"])
+        selected_slot=native_av.prompt_slot(run["video_family"],job)
+        observed_revision=job.get("draft_revision",0)
+        observed_clips={n:ep["clips"][n].get("draft_revision",0) for n in indices}
+        directory=manager.root/str(run_id)
+        run_token=run_scope.set(str(run_id))
+        project_token=project_scope.set((str(project_id),run.get("title")))
+        direct_h3=run["video_family"]=="minimax-h3"
+        try:
+            config=manager.model_config("storyboard")
+            sample_fps=store.get(str(project_id))["storyboard_sample_fps"]
+            if direct_h3:
+                native_av.analyze_h3_segment(run,ep,directory/ep["id"],job,index,
+                                             native_av.dialogue_by_job(ep)[index],config,director.ask,sample_fps=sample_fps)
+            else:
+                source_shots.prepare(manager,run,directory,config,director.ask,
+                                     selection={ep["id"]:indices},checkpoint=False,sample_fps=sample_fps)
+        except (ServiceFailure,NotFound) as exc:
+            raise HTTPException(422,str(exc)) from exc
+        finally:
+            project_scope.reset(project_token)
+            run_scope.reset(run_token)
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current,current_ep,current_index,current_job=prompt_context(conn,project_id,run_id,episode_id,start)
+            storyboard.require(native_av.prompt_slot(current["video_family"],current_job)==selected_slot
+                               and set(current_job["shots"])==indices
+                               and current_job.get("draft_revision",0)==observed_revision
+                               and all(current_ep["clips"][n].get("draft_revision",0)==observed_clips[n] for n in indices),
+                               "本段分镜已更新，请刷新后重试")
+            current_ep.get("prompt_edits",{}).pop(selected_slot,None)
+            current_ep.get("prompt_timebases",{}).pop(selected_slot,None)
+            current_job["real_time"]=True
+            if direct_h3:
+                cues=native_av.dialogue_by_job(current_ep)[current_index]
+                entries=native_av.reference_entries(current,current_ep,directory/current_ep["id"],current_job,current_index)
+                inputs,_=native_av.h3_segment_inputs(current,current_ep,current_job,cues,entries)
+                storyboard.require(inputs==job["h3_segment_draft"]["inputs"],"参考图、时间或对白已更新，请重新解析本段")
+                current_job.update({field:job[field] for field in ("prompt","prompt_format","h3_preview_format","h3_segment_draft")})
+                video_work.record_draft_edit(current,current_ep,[current_job])
+                current["board"]["revision"]+=1
+                manager.write(conn,current)
+                return manager.public(current,connection=conn)
+            for n in indices:
+                for field in video_work.DRAFT_CLIP_FIELDS:
+                    if field in ep["clips"][n]:
+                        current_ep["clips"][n][field]=ep["clips"][n][field]
+            gateway=manager.video_profile_for(conn,current).uses_seedance_asset_library()
+            updated_jobs=[]
+            try:
+                for i,(target,cues) in enumerate(zip(current_ep["jobs"],native_av.dialogue_by_job(current_ep))):
+                    slot=native_av.prompt_slot(current["video_family"],target)
+                    if (indices.intersection(target["shots"]) and can_edit_segment(current,current_ep,target)
+                            and slot not in current_ep.get("prompt_edits",{})):
+                        target["prompt"],_=native_av.job_request(current,current_ep,directory/current_ep["id"],
+                                                                 target,i,cues,preview=True,gateway=gateway)
+                        target["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+                        updated_jobs.append(target)
+            except ServiceFailure as exc:
+                raise HTTPException(422,str(exc)) from exc
+            video_work.record_draft_edit(current,current_ep,updated_jobs,(current_ep["clips"][n] for n in indices))
+            current["board"]["revision"]+=1
+            manager.write(conn,current)
+        return manager.public(current)
 
     def reference_layout(entries):
         return hashlib.sha256(json.dumps(entries,sort_keys=True).encode()).hexdigest()
@@ -2061,7 +2216,8 @@ def production_router(store,manager=None):
             entries=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
         except ServiceFailure as exc:
             raise HTTPException(409,str(exc)) from exc
-        mentions=video_prompt.editor_mentions(run["board"]["images"])
+        direct=run["video_family"]=="minimax-h3" and h3_segment.is_prompt(job["prompt"])
+        mentions={} if direct else video_prompt.editor_mentions(run["board"]["images"])
         return dict(prompt=native_av.prompt_with_editable_references(run,ep,job,entries,mentions),
                     revision=run["board"]["revision"],references=prompt_reference_view(run,ep,job,entries),
                     asset_mentions=mentions)
@@ -2071,9 +2227,15 @@ def production_router(store,manager=None):
         with store.connect() as conn:
             run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
             gateway=manager.video_profile_for(conn,run).uses_seedance_asset_library()
-        sync_prompt_references(run,ep,job,body.prompt)
+        direct=run["video_family"]=="minimax-h3" and h3_segment.is_prompt(body.prompt)
+        if not direct:
+            sync_prompt_references(run,ep,job,body.prompt)
         try:
             entries=native_av.reference_entries(run,ep,manager.root/str(run_id)/str(episode_id),job,index,gateway=gateway)
+            if direct:
+                h3_segment.H3SegmentPrompt.parse_model_text(body.prompt,dict(references=entries))
+        except ModelTextError as exc:
+            raise HTTPException(422,str(exc)) from exc
         except ServiceFailure as exc:
             raise HTTPException(409,str(exc)) from exc
         return prompt_reference_view(run,ep,job,entries)
@@ -2107,7 +2269,8 @@ def production_router(store,manager=None):
         with store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,body.revision)
-            if body.sync_shot_references:
+            direct=run["video_family"]=="minimax-h3" and h3_segment.is_prompt(body.prompt)
+            if body.sync_shot_references and not direct:
                 sync_prompt_references(run,ep,job,body.prompt)
             else:
                 apply_prompt_mentions(run,ep,job,body.mentions)
@@ -2119,20 +2282,24 @@ def production_router(store,manager=None):
             folder=manager.root/str(run_id)/str(episode_id)
             gateway=profile.uses_seedance_asset_library()
             try:
-                if body.reference_layout is not None:
+                if body.reference_layout is not None or direct:
                     entries=native_av.reference_entries(run,ep,folder,job,index,gateway=gateway)
-                    storyboard.require(body.reference_layout==reference_layout(entries),
-                                       "参考图顺序已更新，请重新打开提示词编辑")
+                    if body.reference_layout is not None:
+                        storyboard.require(body.reference_layout==reference_layout(entries),
+                                           "参考图顺序已更新，请重新打开提示词编辑")
+                    if direct:
+                        h3_segment.H3SegmentPrompt.parse_model_text(prompt,dict(references=entries))
                 cues=native_av.dialogue_by_job(ep)[index]
-                native_av.sync_prompt_dialogue(prompt,cues)
+                native_av.sync_prompt_dialogue(prompt,cues,h3=run["video_family"]=="minimax-h3")
                 job["prompt"],_=native_av.job_request(run,ep,folder,job,index,
                     cues,preview=True,gateway=gateway,
                     refresh_reference_guide=body.editable_body)
-            except ServiceFailure as exc:
+            except (ServiceFailure,ModelTextError) as exc:
                 raise HTTPException(409,str(exc)) from exc
             if body.editable_body:
                 ep["prompt_edits"][slot]=job["prompt"]
             job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
+            video_work.record_draft_edit(run,ep,[job])
             run["board"]["revision"]+=1
             manager.write(conn,run)
         return manager.public(run)
@@ -2166,6 +2333,7 @@ def production_router(store,manager=None):
                 job["prompt_format"]=native_av.VIDEO_PROMPT_FORMAT
             except ServiceFailure as exc:
                 raise HTTPException(409,str(exc)) from exc
+            video_work.record_draft_edit(run,ep,[job])
             board["revision"]+=1
             manager.write(conn,run)
         return manager.public(run)

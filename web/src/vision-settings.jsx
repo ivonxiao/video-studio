@@ -47,7 +47,7 @@ function VisionProfileDialog({request,profile,onSaved,onClose}){
   const canReuseKey=!!profile&&profile.protocol===protocol&&profile.base_url===baseUrl?.trim().replace(/\/+$/,'');
   const {name,model,currency,input_rate,cached_input_rate,output_rate,max_output_tokens,inventory_mode,base_url}=profile||defaults;
   const initial={name,model,currency,input_rate,cached_input_rate,output_rate,max_output_tokens,inventory_mode,base_url,
-    protocol:(profile||defaults).protocol,chat_output_format:profile?.chat_output_format||'json_schema'};
+    protocol:(profile||defaults).protocol};
 
   useEffect(()=>{
     if(!notice)return;
@@ -84,10 +84,6 @@ function VisionProfileDialog({request,profile,onSaved,onClose}){
       <Form.Item name="protocol" label="接口协议" rules={[{required:true,message:'请选择协议'}]}>
         <Select options={protocols}/>
       </Form.Item>
-      {protocol==='chat_completions'&&<Form.Item name="chat_output_format" label="结构化输出">
-        <Select options={[{value:'json_schema',label:'严格 JSON Schema（默认）'},
-          {value:'json_object',label:'JSON 对象（兼容模式）'}]}/>
-      </Form.Item>}
       <Form.Item name="base_url" label="接口 Base URL" rules={[{required:true,message:'请输入接口地址'}]}>
         <Input autoComplete="off" placeholder="https://服务商地址/v1"/>
       </Form.Item>

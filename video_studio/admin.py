@@ -166,11 +166,13 @@ def create_app():
         adapter = LLMAdapter(config)
         try:
             adapter.probe()
+        except ModelFailure as exc:
+            raise HTTPException(422,exc.for_test()) from exc
         except (APIConnectionError,APIStatusError,ValidationError) as exc:
             status=504 if isinstance(exc,APITimeoutError) else 422 if isinstance(exc,ValidationError) else 502
             raise HTTPException(status, diagnostic(exc,config,"文本连接测试",0).for_test()) from exc
         except ValueError as exc:
-            raise HTTPException(422, "模型响应未通过结构化决策验证") from exc
+            raise HTTPException(422, "模型响应未通过文本决策验证") from exc
         finally:
             adapter.client.close()
         return {"model": config.model}

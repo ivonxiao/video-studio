@@ -101,12 +101,12 @@ def number(*values, integer=False):
                  and isfinite(value) and (not integer or type(value) is int)), None)
 
 
-def cached_input_tokens(usage):
+def cached_input_tokens(usage, *, prefer_prompt=False):
     def field(obj,key):
         return obj.get(key) if isinstance(obj,dict) else getattr(obj,key,None)
 
-    return number(field(field(usage,"input_tokens_details"),"cached_tokens"),
-                  field(field(usage,"prompt_tokens_details"),"cached_tokens"),
+    keys=("prompt_tokens_details","input_tokens_details") if prefer_prompt else ("input_tokens_details","prompt_tokens_details")
+    return number(*(field(field(usage,key),"cached_tokens") for key in keys),
                   field(usage,"prompt_cache_hit_tokens"),field(usage,"cached_tokens"),integer=True)
 
 

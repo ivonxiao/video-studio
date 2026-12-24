@@ -14,7 +14,7 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from pydantic import StringConstraints
+from pydantic import Field, StringConstraints
 from starlette.requests import ClientDisconnect
 
 from .art_direction import ArtDirection
@@ -39,6 +39,10 @@ class Target(StrictModel):
     locale: Annotated[
         str, StringConstraints(pattern=r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,7}$")
     ]
+
+
+class StoryboardSampling(StrictModel):
+    storyboard_sample_fps: float | None = Field(ge=1, le=12, allow_inf_nan=False)
 
 
 class ProjectStore:
@@ -72,6 +76,9 @@ class ProjectStore:
                     UNIQUE (project_id, position)
                 );
             """)
+            conn.execute("BEGIN IMMEDIATE")
+            if not any(row["name"]=="storyboard_sample_fps" for row in conn.execute("PRAGMA table_info(projects)")):
+                conn.execute("ALTER TABLE projects ADD COLUMN storyboard_sample_fps REAL")
 
     @contextmanager
     def project_activity(self, project_id: str, *, exclusive=False, wait=False):
@@ -226,6 +233,15 @@ def projects_router(store: ProjectStore) -> APIRouter:
     @router.get("/{project_id}")
     def get_project(project_id: UUID):
         return store.get(str(project_id))
+
+    @router.put("/{project_id}/storyboard-sampling", response_model=StoryboardSampling)
+    def save_storyboard_sampling(project_id: UUID, edit: StoryboardSampling):
+        with store.connect() as conn:
+            cursor=conn.execute("UPDATE projects SET storyboard_sample_fps=? WHERE id=?",
+                                (edit.storyboard_sample_fps,str(project_id)))
+            if not cursor.rowcount:
+                raise HTTPException(404,"找不到该短剧项目")
+        return edit
 
     @router.put("/{project_id}/target")
     def save_target(project_id: UUID, target: Target):

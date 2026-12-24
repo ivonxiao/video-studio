@@ -78,7 +78,7 @@ def backfill(manager,run,config,ask):
                       assets=[(a["kind"],a["name"],a.get("reason","")) for a in sample(assets,80)],
                       events=sample(list(dict.fromkeys(s["note"] for s in staging if s.get("note"))),80))
         if assets or evidence["events"]:
-            result=ask(config,GUIDE+" Return the StoryBackground object itself. Use only these previously "
+            result=ask(config,GUIDE+" Return the story background fields at the top level. Use only these previously "
                        "saved observations. Do not infer an ending or genre from a lone prop.",evidence,[],StoryBackground)
         else:
             result=StoryBackground()

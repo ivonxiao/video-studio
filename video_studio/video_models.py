@@ -4,7 +4,7 @@ from typing import Literal
 
 VideoFamily = Literal["seedance-2.0","seedance-2.0-fast","seedance-2.0-mini",
                       "seedance-2.5","seedance-2.5-flash","minimax-h3","wan3"]
-VideoProtocol = Literal["ark","wan","minimax","openrouter"]
+VideoProtocol = Literal["ark","wan","minimax","openrouter","h3-comfyui"]
 
 
 @dataclass(frozen=True)

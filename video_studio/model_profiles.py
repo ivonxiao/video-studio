@@ -1,14 +1,15 @@
 """Saved model connections and stage assignments for the workbench."""
 import json
+from typing import get_args
 from uuid import uuid4
 
 from pydantic import SecretStr
 
-from .llm import LLMConfig, LLMProfileEdit, LLMPublic
+from .llm import LLMConfig, LLMProfileEdit, LLMPublic, ModelStage
 
 
 FIELDS = ("version", "protocol", "base_url", "model")
-STAGES = ("default", "assets", "storyboard")
+STAGES = get_args(ModelStage)
 LEGACY_PROFILE = "00000000-0000-4000-8000-000000000001"
 
 
@@ -31,7 +32,13 @@ class ModelProfiles:
             default_id TEXT REFERENCES studio_llm_profiles(id), assets_id TEXT REFERENCES studio_llm_profiles(id),
             storyboard_id TEXT REFERENCES studio_llm_profiles(id))""")
         conn.execute("INSERT INTO studio_llm_routing(id,version) VALUES(1,0) ON CONFLICT DO NOTHING")
-        if legacy and self.routing(conn)["version"] == 0:
+        routing = self.routing(conn)
+        # Release obsolete assignments so the retained legacy foreign key cannot block profile deletion.
+        for column in ("h3_storyboard_id", "h3_prompt_id"):
+            if column in routing.keys() and routing[column]:
+                conn.execute(f"""UPDATE studio_llm_routing SET {column}=NULL, version=version+1
+                    WHERE id=1 AND {column} IS NOT NULL""")
+        if legacy and routing["version"] == 0:
             options = legacy.get("options", {})
             self.insert(conn, LEGACY_PROFILE, legacy["model"],
                         (*(legacy[key] for key in FIELDS), legacy["secret"],
@@ -52,23 +59,30 @@ class ModelProfiles:
         return self.sql(conn, "SELECT * FROM studio_llm_profiles WHERE id=?", (key,)).fetchone() if key else None
 
     @staticmethod
+    def profile_options(row):
+        options=json.loads(row["options"])
+        options.pop("storyboard_sample_fps",None)
+        return options
+
+    @staticmethod
     def public(row):
-        return LLMPublic(**{k: row[k] for k in FIELDS}, **json.loads(row["options"]), has_api_key=True)
+        return LLMPublic(**{k: row[k] for k in FIELDS}, **ModelProfiles.profile_options(row), has_api_key=True)
 
     def public_llm(self):
         with self.store.connect() as conn:
             row = self.row(conn, self.routing(conn)["default_id"])
             return self.public(row) if row else None
 
-    def current_llm(self, stage="default"):
+    def current_llm(self, stage:ModelStage="default"):
         from .store import NotFound
 
         with self.store.connect() as conn:
             routing = self.routing(conn)
-            row = self.row(conn, routing[stage + "_id"] or routing["default_id"])
+            selected = routing[stage + "_id"]
+            row = self.row(conn, selected or routing["default_id"])
         if row is None:
             raise NotFound("还没有保存模型配置")
-        config = LLMConfig(**{k: row[k] for k in FIELDS}, **json.loads(row["options"]),
+        config = LLMConfig(**{k: row[k] for k in FIELDS}, **ModelProfiles.profile_options(row),
                            api_key=self.cipher().decrypt(bytes(row["secret"])).decode())
         config._ledger = self.ledger
         config._profile_id = row["id"]
@@ -153,11 +167,11 @@ class ModelProfiles:
                 other = self.sql(conn, "SELECT 1 FROM studio_llm_profiles WHERE id<>? LIMIT 1", (key,)).fetchone()
                 if other:
                     raise Conflict("这是默认模型，请先切换默认模型再删除")
-            self.sql(conn, """UPDATE studio_llm_routing SET
-                default_id=CASE WHEN default_id=? THEN NULL ELSE default_id END,
-                assets_id=CASE WHEN assets_id=? THEN NULL ELSE assets_id END,
-                storyboard_id=CASE WHEN storyboard_id=? THEN NULL ELSE storyboard_id END,
-                version=version+1 WHERE id=1 AND (default_id=? OR assets_id=? OR storyboard_id=?)""", (key,)*6)
+            columns = [stage + "_id" for stage in STAGES]
+            cleared = ", ".join(f"{column}=CASE WHEN {column}=? THEN NULL ELSE {column} END" for column in columns)
+            used = " OR ".join(f"{column}=?" for column in columns)
+            self.sql(conn, f"UPDATE studio_llm_routing SET {cleared}, version=version+1 WHERE id=1 AND ({used})",
+                     (key,) * (2 * len(columns)))
             self.sql(conn, "DELETE FROM studio_llm_profiles WHERE id=?", (key,))
             return self.catalogue(conn)
 

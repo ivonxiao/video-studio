@@ -163,8 +163,8 @@ def read(manager,run,folder,item,catalog,images):
     result=director.ask(manager.model_config(),
         GUIDE+" From the supplied source evidence, describe only the printed image and its physical layout. "
         "Keep legible dates and plot clues. Choose evidence_index where the front of the physical print is visible. "
-        "Return its outer bounds as normalized print_box [x,y,width,height]. If no supplied frame shows the printed side, return "
-        "print_box=null and people=[]. Never use a reaction shot, a holder's face, or the back of the print. "
+        "Give print_box as normalized x, y, width and height. If no supplied frame shows the printed side, write "
+        "print_box: unknown and people: none. Never use a reaction shot, a holder's face, or the back of the print. "
         "For each distinct person within those bounds, use a supplied role_id only if the story or source "
         "pictures support the match. A spoken identification of the pictured person takes precedence over resemblance. "
         "A childhood photo can depict an existing adult character. Use match_basis=story when dialogue or plot "
@@ -172,7 +172,7 @@ def read(manager,run,folder,item,catalog,images):
         "Use null for a person with no reliable match. Give source_name only for an evidenced fictional name. "
         "For each of these people record approximate life stage, gender if supported, body build, role and photo-specific "
         "pose and wardrobe. Record the life stage visible inside the print, even when it differs from the current role. "
-        "Use appearance.gender male/female, life_stage and build with the schema labels, or null. "
+        "Use the listed values for appearance.gender, life_stage and build, or write unknown. "
         "Omit facial features and signatures of the original performers. List people in print order, left to right.",
         dict(prop=item["name"],evidence=evidence,roles=[dict(id=a["candidate"],name=a["name"],
              aliases=list(run.get("character_names",{}).get(a["candidate"],{}).get("aliases",{}))) for a in roles[:18]]),

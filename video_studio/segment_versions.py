@@ -67,11 +67,17 @@ def archive(run,ep,job,folder,i,version,provider_model=None,*,resolution=None,or
     shutil.copyfile(source,temp)
     os.replace(temp,dest)
     library["last_number"]+=1
-    library["items"].append(dict(id=version,number=library["last_number"],prompt=job.get("prompt",""),frames=frames or job["frames"],
+    library["items"].append(dict(id=version,number=library["last_number"],prompt=job.get("submitted_prompt",job.get("prompt","")),frames=frames or job["frames"],
         model=run["video_family"],provider_model=provider_model,resolution=resolution,
         references=job.get("submitted_references"),shot_assets=job.get("submitted_shot_assets"),
         asset_versions=job.get("submitted_asset_versions"),origin=origin,rework_shot=rework_shot,
         created=datetime.now(timezone.utc).isoformat()))
+    if rewriter:=job.get("h3_prompt_model"):
+        library["items"][-1]["h3_prompt_model"]=rewriter
+    if guide:=job.get("submitted_motion_guide"):
+        library["items"][-1]["motion_guide"]=guide
+    if audio:=job.get("submitted_audio"):
+        library["items"][-1]["audio_mode"]=audio
     library["selected"]=version
 
 
@@ -88,7 +94,7 @@ def can_manage_versions(run):
 
     state=run["state"]
     idle=state in {"storyboard_review","review","final_review","completed"} or (
-        state=="cancelled" and run.get("video_confirmed"))
+        state in {"failed","cancelled"} and run.get("video_confirmed"))
     return bool(run.get("pipeline")=="native_av" and idle and not video_work.manual(run))
 
 
@@ -187,8 +193,7 @@ def mount(router,path,manager,store):
             in_progress=run["state"] in {"queued","running"}
             active=video_work.requests(run)
             bulk=in_progress and video_work.bulk(run)
-            idle=(run["state"] in {"storyboard_review","review","final_review","completed"} or
-                  run["state"]=="cancelled" and run.get("video_confirmed") and not active)
+            idle=can_manage_versions(run)
             stopping=conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(str(run_id),)).fetchone()
             storyboard.require(not stopping and (idle or in_progress and (bulk or video_work.manual(run))),"请等待当前制作环节完成")
             storyboard.require(body.revision==run["board"]["revision"],"分镜已更新，请刷新后再生成")

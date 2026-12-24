@@ -1,5 +1,4 @@
 import json
-import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -7,41 +6,16 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from openai import APIStatusError, OpenAI
-from openai.lib._parsing._responses import type_to_text_format_param
+from openai import OpenAI
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 
-from .llm_usage import SCHEMA_REPAIR_INSTRUCTION, request_with_retries
+from .llm_usage import TEXT_REPAIR_INSTRUCTION, request_with_retries
+from .model_errors import ModelFailure
+from .model_text import ModelTextError, output_instructions, read_model_text
 from .domain import Content, Decision, Market, RevisionRequest, StrictModel, decision_context
 
 
 MODEL_READ_TIMEOUT_SECONDS = 600
-
-
-def structured_chat(client, config, schema, **request):
-    create = client.chat.completions.create
-    json_mode = {"type": "json_object"}
-    if config.chat_output_format == "json_object":
-        return create(response_format=json_mode, **request)
-    strict = type_to_text_format_param(schema)
-    response_format = {"type": "json_schema", "json_schema": {
-        key: value for key, value in strict.items() if key != "type"
-    }}
-    try:
-        return create(response_format=response_format, **request)
-    except APIStatusError as exc:
-        if exc.status_code not in {400, 422}:
-            raise
-        detail = str(exc.body or "").lower()
-        if not any(field in detail for field in ("response_format", "json_schema", "json schema")):
-            raise
-        if not any(reason in detail for reason in ("unsupported", "not supported", "does not support",
-                                                   "invalid schema", "invalid response_format",
-                                                   "unknown parameter", "unrecognized")):
-            raise
-        logging.getLogger(__name__).info("Structured Chat Completions rejected (HTTP %s); using json_object for %s",
-                                        exc.status_code, config.model)
-        return create(response_format=json_mode, **request)
 
 
 class ModelOptions(StrictModel):
@@ -50,8 +24,15 @@ class ModelOptions(StrictModel):
     cached_input_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     output_rate: float | None = Field(default=None,ge=0,le=1000000,allow_inf_nan=False)
     currency: Literal["CNY","USD"] = "CNY"
-    chat_output_format: Literal["json_schema", "json_object"] = "json_schema"
     inventory_mode: Literal["video","frames"] = "video"
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_options(cls,value):
+        obsolete={"chat_output_format","h3_prompt_images"}
+        if isinstance(value,dict) and obsolete & value.keys():
+            value={key:option for key,option in value.items() if key not in obsolete}
+        return value
 
     @field_validator("inventory_mode",mode="before")
     @classmethod
@@ -143,9 +124,17 @@ class LLMAdapter:
 
     def decide(self, context: dict, frames: list[str],stage="台词修订") -> Decision:
         def request(receipt,guidance):
-            data=dict(context,previous_schema_validation=guidance) if guidance else context
-            instructions=SYSTEM+SCHEMA_REPAIR_INSTRUCTION if guidance else SYSTEM
-            return self._decide(data,frames,receipt,instructions)
+            data=dict(context,previous_text_issue=guidance) if guidance else context
+            instructions=SYSTEM+output_instructions(Decision)
+            if guidance:
+                instructions+=TEXT_REPAIR_INSTRUCTION
+            answer=self._decide(data,frames,receipt,instructions)
+            try:
+                return read_model_text(Decision,answer)
+            except ModelTextError as exc:
+                raise ModelFailure("模型文本缺少可用内容",str(exc),"请核对缺失字段后重试。",
+                                   model=self.config.model,protocol=self.config.protocol,stage=stage,images=len(frames),
+                                   category="schema_validation") from exc
         return request_with_retries(self.config,stage,request)
 
     def _decide(self,context,frames,receipt,instructions):
@@ -160,21 +149,17 @@ class LLMAdapter:
                         *[{"type": "input_image", "image_url": url, "detail": "low"} for url in frames],
                     ]},
                 ],
-                text={"format":type_to_text_format_param(Decision)},
                 store=False,
             )
             receipt.capture(response)
             if response.status=="incomplete" or not response.output_text:
                 raise ValueError("The model did not return an actionable decision")
-            return Decision.model_validate_json(response.output_text)
+            return response.output_text
 
-        response = structured_chat(self.client,self.config,Decision,
+        response = self.client.chat.completions.create(
             model=self.config.model, **self.config.output_budget,
             messages=[
-                {"role": "system", "content": (
-                    instructions + "\nReturn a JSON object matching this JSON Schema:\n"
-                    + json.dumps(Decision.model_json_schema())
-                )},
+                {"role": "system", "content": instructions},
                 {"role": "user", "content": [
                     {"type": "text", "text": content},
                     *[{"type": "image_url", "image_url": {"url": url}} for url in frames],
@@ -182,12 +167,13 @@ class LLMAdapter:
             ],
         )
         receipt.capture(response)
-        if response.choices and response.choices[0].finish_reason=="length":
+        choice=response.choices[0] if response.choices else None
+        if choice and choice.finish_reason=="length":
             raise ValueError("模型达到输出长度限制")
-        answer = response.choices[0].message.content if response.choices else None
-        if answer is None:
+        if (not choice or choice.finish_reason=="content_filter"
+                or getattr(choice.message,"refusal",None) or not choice.message.content):
             raise ValueError("The model did not return an actionable decision")
-        return Decision.model_validate_json(answer)
+        return choice.message.content
 
     def classify(self, market: Market, request: RevisionRequest) -> tuple[Decision, str]:
         line, facts = decision_context(market, request)
@@ -214,7 +200,7 @@ class LLMAdapter:
             "approved_facts": [],
         }, [],"文本连接测试")
         if decision.kind != "wording" or decision.fact_changes:
-            raise ValueError("The model did not pass the structured decision check")
+            raise ValueError("The model did not pass the text decision check")
 
 
 def fixture_classifier(path: Path) -> Classifier:

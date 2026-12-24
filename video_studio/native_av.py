@@ -2,20 +2,23 @@
 import math
 import re
 import subprocess
+from collections import defaultdict
 from copy import deepcopy
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from pydantic import Field
 from .brand_design import BRAND_RULE, brand_guide
-from .source_shots import reconcile_cast, section_ranges, timeline
+from .source_shots import SOURCE_ASSET_REFERENCE, english_description, reconcile_cast, section_ranges, timeline
 from .domain import StrictModel
 from .llm_usage import check_run_active
-from . import render_media as media, storyboard, currency, video_prompt, character_names, wearable_continuity, speech_fit, dialogue_timing
+from . import render_media as media, storyboard, currency, video_prompt, character_names, asset_merge, wearable_continuity, speech_fit, dialogue_timing, h3_segment
+from .model_text import ModelTextError
 from .render_services import Rejected, ServiceFailure, VIDEO_LIMITS
 
 
 STORYBOARD_FORMAT = 3
 VIDEO_PROMPT_FORMAT = 25
+H3_PREVIEW_FORMAT = 3
 SHORT_DRAFT_MERGE_SECONDS = 5
 LOCALIZATION_PREFIX = "项目本地化要求 · "
 SOURCE_BACKGROUND_PREFIX = "原作剧情背景"
@@ -30,6 +33,8 @@ VIDEO_OUTPUT_RULE = (
 
 
 def final_video_prompt(text, *, target=None):
+    if h3_segment.is_prompt(text):
+        return video_prompt.h3_dialogue_only(h3_segment.normalize_subject_labels(text))
     # Older editable drafts included a brand instruction that implied subtitles.
     text=text.replace("Apply the same substitutions to any legacy quoted brand in spoken dialogue or subtitles.",
                       "Apply the same substitutions to any legacy quoted brand in spoken dialogue.")
@@ -218,9 +223,12 @@ def localize_prepared_dialogue(manager,run,directory,config,ask,*,gateway=False)
         revised={old["text"]:new["text"] for old,new in zip(original.get("lines",[]),episode.get("lines",[]))
                  if old["text"]!=new["text"]}
         changed+=sum(old["text"]!=new["text"] for old,new in zip(original.get("lines",[]),lines))
+        original_dialogue={prompt_slot("minimax-h3",job):tuple(line["text"] for line in group)
+                           for job,group in zip(original.get("jobs",[]),dialogue_by_job(original))} if original.get("jobs") else {}
         for slot,prompt in episode.get("prompt_edits",{}).items():
-            for quote in reversed(video_prompt.spoken_quotes(prompt)):
-                current=quote[0][1:-1]
+            for quote in reversed(video_prompt.spoken_quotes(prompt,h3=slot.startswith("minimax-h3/"),
+                                                             texts=original_dialogue.get(slot,()))):
+                current=video_prompt.dialogue_text(quote)
                 text=revised.get(current,names.replace(current))
                 if text!=current:
                     prompt=video_prompt.replace_spoken_quote(prompt,quote,text) or prompt
@@ -434,11 +442,11 @@ def dialogue_by_job(ep,*,include_source=False,locale=None,family=None):
     return groups
 
 
-def sync_prompt_dialogue(prompt,cues):
-    quotes=video_prompt.spoken_quotes(prompt)
+def sync_prompt_dialogue(prompt,cues,*,h3=False):
+    quotes=video_prompt.spoken_quotes(prompt,h3=h3,texts=tuple(cue["text"] for cue in cues))
     if not cues or len(quotes)!=len(cues):
         return False
-    values=[match[0][1:-1].strip() for match in quotes]
+    values=[video_prompt.dialogue_text(match).strip() for match in quotes]
     if not all(0<len(value)<=1000 for value in values):
         return False
     for cue,value in zip(cues,values):
@@ -717,7 +725,11 @@ def video_reference_plan(run,ep,folder,job,i,*,preview=False,gateway=False,tiles
 def reference_entries(run,ep,folder,job,i,*,gateway=False):
     tiles={}
     _,names,associations,_=video_reference_plan(run,ep,folder,job,i,preview=True,gateway=gateway,tiles=tiles)
-    label=reference_label(run["video_family"])
+    return describe_references(run["video_family"],names,associations,tiles)
+
+
+def describe_references(family,names,associations,tiles):
+    label=reference_label(family)
     return [dict(label=label.format(n),name=name,asset_ids=ids,tiles={key:tiles[key] for key in ids if key in tiles})
             for n,(name,ids) in enumerate(zip(names,associations),1)]
 
@@ -762,8 +774,10 @@ def editable_prompt_body(prompt):
                                     "视频道具定稿 ","照片道具 ","逐镜资产绑定：","镜头引用 "))]
     for index,line in enumerate(lines):
         if heading:=video_prompt.EDITOR_SHOT.match(line):
-            body=re.sub(r"^(?:本镜(?:使用|参考)[^。\n]*。|本镜无已绑定的参考资产。)\s*","",line[heading.end():])
-            lines[index]=line[:heading.end()]+video_prompt.without_overlays(body)
+            body=line[heading.end():]
+            transition=video_prompt.CONTINUOUS_CAMERA if body.startswith(video_prompt.CONTINUOUS_CAMERA) else ""
+            body=re.sub(r"^(?:本镜(?:使用|参考)[^。\n]*。|本镜无已绑定的参考资产。)\s*","",body.removeprefix(transition))
+            lines[index]=line[:heading.end()]+transition+video_prompt.without_overlays(body)
     return "\n".join(lines)
 
 
@@ -774,6 +788,8 @@ def prompt_editor_text(prompt,entries,images):
 
 
 def prompt_with_editable_references(run,ep,job,entries,mentions):
+    if run["video_family"]=="minimax-h3" and h3_segment.is_prompt(job["prompt"]):
+        return direct_h3_submission(run,job["prompt"],entries)
     images=run["board"]["images"]
     replacements={label:mentions[key] for key,label in reference_asset_tokens(entries).items()}
     # A shared or packed image can represent multiple assets. Choose the label for
@@ -784,7 +800,11 @@ def prompt_with_editable_references(run,ep,job,entries,mentions):
         replacements[tokens[key]]=mentions[key]
     found=set()
     lines=[]
-    for line in editable_prompt_body(job["prompt"]).splitlines():
+    prompt=job["prompt"]
+    if run["video_family"]=="minimax-h3":
+        cues=dialogue_by_job(ep)[ep["jobs"].index(job)]
+        prompt=video_prompt.tag_h3_dialogue(prompt,run["locale"],tuple(cue["text"] for cue in cues))
+    for line in editable_prompt_body(prompt).splitlines():
         heading=video_prompt.EDITOR_SHOT.match(line)
         shot=int(heading[1])-1 if heading else None
         if shot not in job["shots"]:
@@ -813,7 +833,20 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
 
     images=run["board"]["images"]
     tiles={}
-    refs,_,associations,notes=video_reference_plan(run,ep,folder,job,i,preview=preview,gateway=gateway,tiles=tiles)
+    refs,names,associations,notes=video_reference_plan(run,ep,folder,job,i,preview=preview,gateway=gateway,tiles=tiles)
+    slot=prompt_slot(run["video_family"],job)
+    override=ep.get("prompt_edits",{}).get(slot)
+    if run["video_family"]=="minimax-h3" and not job.get("rework"):
+        if override and h3_segment.is_prompt(override):
+            entries=describe_references(run["video_family"],names,associations,tiles)
+            return direct_h3_submission(run,override,entries),refs
+        if override is None and (draft:=job.get("h3_segment_draft")):
+            entries=describe_references(run["video_family"],names,associations,tiles)
+            if not preview:
+                inputs,_=h3_segment_inputs(run,ep,job,cues,entries)
+                if inputs!=draft["inputs"]:
+                    raise ServiceFailure("本段的参考图、时间或对白已更新，请重新解析分镜后再生成。")
+            return direct_h3_submission(run,draft["prompt"],entries),refs
     start,end=job["start"],job["start"]+job["frames"]
     asset_ids=job_assets(run,ep,job)
     seen=set()
@@ -826,15 +859,17 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
     cast_names=run.get("character_names",{})
     catalog={a["candidate"]:dict(a,localized_names=cast_names[a["candidate"]]) if a["candidate"] in cast_names else a
              for a in run["agent"]["assets"]}
-    slot=prompt_slot(run["video_family"],job)
-    override=ep.get("prompt_edits",{}).get(slot)
     timing_job=output_timing(job,cues,run["locale"],full_timing=override is None)
-    shots=timeline(ep,timing_job)
+    shots=timeline(ep,timing_job,use_references=True)
+    h3_family=run["video_family"]=="minimax-h3"
+    h3=h3_family and override is None and bool(shots)
     wearables=wearable_continuity.plan(ep,catalog) if shots and override is None else []
     parts=[f"本段 {job['duration']} 秒，依镜号顺序剪辑实拍短剧。"]
-    if override is None:
-        parts.append("镜头时间为参考，可为完整动作与对白微调秒点。相邻镜号是独立机位，"
-                     "按分镜所列顺序直接硬切，不能用摇移、溶解或叠化把两个机位接成一个镜头。"
+    if h3:
+        parts.append("同一 [Shot] 内按时间连续拍摄。接续同一动作时，沿用前一画面的人物朝向、姿势、手部和道具状态。")
+    elif override is None:
+        parts.append("镜头时间为参考，可为完整动作与对白微调秒点。标为同一镜头的画面连续拍摄，"
+                     "其余镜号按分镜顺序直接硬切，不能用摇移、溶解或叠化把两个机位接成一个镜头。"
                      "在本段结束前完成已列动作和台词。完成后保持分镜明确的画面状态。")
     label=reference_label(run["video_family"])
     slots={key:asset_token(label.format(n),tiles.get(key)) for n,ids in enumerate(associations,1) for key in ids}
@@ -851,9 +886,30 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
     defaults=aliases(())
     spoken=tuple(cue["text"] for cue in cues)
 
+    def dialogue_literal(text):
+        return video_prompt.h3_dialogue_tag(text,run["locale"]) if h3_family else f"“{text}”"
+
     def rewrite_visual(text,shot=None,*,keys=None):
         mapping=by_shot.get(shot,defaults) if keys is None else aliases(keys,scoped=True)
         bound_scene=shot in bound_scenes if keys is None else any(slots.get(key) in setting_tokens for key in keys)
+        if SOURCE_ASSET_REFERENCE.search(text):
+            bound=shot_assets.get(shot,()) if keys is None else keys
+
+            def source_reference(match):
+                key=match[1]
+                asset=images.get(key) or catalog.get(key,{})
+                if key in bound and key in tokens:
+                    return tokens[key]
+                if asset.get("kind")=="characters":
+                    identity=asset.get("parent") or key
+                    active={tokens[other] for other in bound if other in tokens
+                            and images[other]["kind"]=="characters"
+                            and (images[other].get("parent") or other)==identity}
+                    if len(active)==1:
+                        return next(iter(active))
+                return asset.get("name", "")
+
+            text=SOURCE_ASSET_REFERENCE.sub(source_reference,text)
         return video_prompt.rewrite(text,mapping,spoken,cast=cast_tokens,props=prop_tokens,
                                     settings=setting_tokens,bound_scene=bound_scene)
 
@@ -894,12 +950,33 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
         reference_guide.append(f"视频道具定稿 {token}：{description}")
     parts.extend(reference_guide)
     shot_cast={}
+    h3_dialogue={}
+    h3_story=[]
+    h3_fallback=[]
+    if h3:
+        speakers={}
+        for cue,timing in zip(cues,planned_dialogue(ep,timing_job,cues)):
+            shot_index=next((n for n,shot in enumerate(shots) if timing["at"]<shot["segment_seconds"][1]),len(shots)-1)
+            index=shots[shot_index]["shot"]-1
+            name=video_prompt.rewrite(cue["speaker"],by_shot.get(index,defaults))
+            references=[m[0] for m in re.finditer(video_prompt.REFERENCE,name) if m[0] in cast_tokens]
+            speaker=references[0] if references else name
+            speaker_key=next((parent for parent,group in costumes.items() if speaker in group),speaker)
+            if speaker=="画外人物":
+                speaker_key=cue["speaker"]
+            speaker_id=speakers.setdefault(speaker_key,len(speakers)+1)
+            if speaker=="画外人物":
+                speaker="off-screen speaker"
+            line=(f"From 00:{timing['at']:06.3f} to 00:{timing['finish_by']:06.3f}, "
+                  f"{speaker} (S{speaker_id}) says, "
+                  +dialogue_literal(cue["text"]))
+            h3_dialogue.setdefault(shot_index,[]).append(line)
     if shots:
         if i and not shots[0].get("visual_section"):
             previous=timeline(ep,ep["jobs"][i-1])
             if previous and previous[-1]["shot"]==shots[0]["shot"]:
                 parts.append("衔接：接续同一原片镜头，沿用分镜明确记录的人物与道具状态，依本段列出的动作继续。")
-        for shot in shots:
+        for shot_index,shot in enumerate(shots):
             a,b=shot["segment_seconds"]
             index=shot["shot"]-1
             section_assets=shot.get("section_assets")
@@ -910,13 +987,15 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
             shot_cast[shot["shot"]]="本镜使用"+"、".join(all_active)+"。" if all_active else "本镜无已绑定的参考资产。"
             actors=sum(k in slots and images[k]["kind"]=="characters" for k in keys)
             on_camera=list(dict.fromkeys(slots[k] for k in keys if k in slots and images[k]["kind"]=="characters"))
-            crowd=re.search(r"人群|围观者|路人|群众|宾客们|一众宾客", " ".join(shot.get(phase,"") for phase in ("opening","change","closing")))
+            crowd=re.search(r"人群|围观者|路人|群众|宾客们|一众宾客|crowd|onlookers|bystanders|guests|audience",
+                            " ".join(shot.get(phase,"") for phase in ("opening","change","closing")),re.I)
+            crowd_rule="背景群众按本镜描述出现，群众不得沿用有定稿角色的脸与服装。" if crowd else ""
+            parts_only=not on_camera and not crowd and re.search(
+                r"空镜|无人物|无人入画|特写[^。]*?(?:手|指)|empty shot|no people|hands only",shot["camera"],re.I)
             if on_camera:
                 label="画内主要角色只限" if crowd else "画内现场人物只限"
-                cast_rule=label+"、".join(on_camera)+"，每名角色只出现一次，画外人物不得入画。"
-                if crowd:
-                    cast_rule+="背景群众按本镜描述出现，群众不得沿用有定稿角色的脸与服装。"
-            elif re.search(r"空镜|无人物|无人入画|特写[^。]*?(?:手|指)",shot["camera"]) and not crowd:
+                cast_rule=label+"、".join(on_camera)+"，每名角色只出现一次，画外人物不得入画。"+crowd_rule
+            elif parts_only:
                 cast_rule="本镜不出现现场人物的脸或身体，只按动作要求呈现局部手部或道具。"
             else:
                 cast_rule=""
@@ -928,25 +1007,72 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                 clip=ep["clips"][index]
                 after_change=start>clip["start"]+(clip["frames"]-1)/2
                 accessory_note=wearable_continuity.prompt_lines(plan,people,includes_change="change" in shot,
-                                                               after_change=after_change)
+                                                               after_change=after_change,english=h3)
             phases=[video_prompt.without_inferred_speech(video_prompt.without_overlays(shot[k]))
                     for k in ("opening","change","closing") if shot.get(k)]
             if shot.get("opening"):
                 phases[0]=video_prompt.without_conflicting_group_stance(phases[0],actors)
-            action=" → ".join(filter(None,phases))
-            visual="。".join(filter(None,(video_prompt.without_overlays(shot["camera"]),action)))
-            description=rewrite_visual(visual+"。" if visual else "",index,keys=keys if section_assets is not None else None)
+            camera=video_prompt.without_overlays(shot["camera"])
+            end="。"
+            if h3:
+                visual_parts=[text for part in (camera,*phases) if (text:=part.strip(" 。"))]
+                if all(english_description(part) for part in visual_parts):
+                    visual=" ".join(part if part.endswith((".","!","?")) else part+"." for part in visual_parts)
+                    end=""
+                else:
+                    visual="。".join(visual_parts)
+                excerpt=shot.get("story_context") or shot.get("change") or shot.get("closing")
+                if excerpt:
+                    synopsis=rewrite_visual(video_prompt.without_inferred_speech(video_prompt.without_overlays(excerpt)),
+                                            index,keys=keys)
+                    synopsis=" ".join(synopsis.split())
+                    if synopsis:
+                        synopsis_parts=h3_story if shot.get("story_context") else h3_fallback
+                        synopsis_parts.append(synopsis if synopsis.endswith((".","!","?","。","！","？")) else synopsis+".")
+            else:
+                action=" → ".join(filter(None,phases))
+                visual="。".join(filter(None,(camera,action)))
+            description=rewrite_visual(visual+end if visual else "",index,keys=keys if section_assets is not None else None)
             description=video_prompt.physical_props(description,set(active),photo_tokens,prop_tokens)
+            if h3:
+                described=video_prompt.inline_visual_references(description)
+                listed=set(on_camera)
+                if listed&described:
+                    missing=[token for token in on_camera if token not in described]
+                    cast_rule=("Also visible: "+", ".join(missing)+". " if missing else "")
+                elif on_camera:
+                    cast_rule="Character references for this shot: "+", ".join(on_camera)+". "
+                elif parts_only:
+                    cast_rule="Show only the hands or props explicitly described in this shot; no full characters appear. "
+                else:
+                    cast_rule=""
+                if crowd:
+                    cast_rule+="Background extras may appear as described, but must not reuse referenced characters' faces or costumes. "
+                remaining=[token for token in active if token not in described and token not in listed]
+                cast="本镜使用"+"、".join(remaining)+"。" if remaining else ""
             cuts="".join(f"本镜在约 {cut:g} 秒切到另一机位，直接硬切。"
                          for cut in shot.get("internal_cuts",[]))
-            if shot.get("hard_cut"):
+            if shot.get("hard_cut") and not h3:
                 cuts="切到新机位。"+cuts
-            parts.append(f"镜头 {shot['shot']}（{a:g}–{b:g} 秒）：{cast}{cuts}{cast_rule}{accessory_note}{description}")
+            continuous=bool(shot_index and shot.get("continues_camera") and
+                            shots[shot_index-1]["source_seconds"][1]==shot["source_seconds"][0])
+            transition=video_prompt.CONTINUOUS_CAMERA if continuous else ""
+            parts.append(f"镜头 {shot['shot']}（{a:g}–{b:g} 秒）：{transition}{cast}{cuts}{cast_rule}{accessory_note}{description}")
+            if h3 and shot_index in h3_dialogue:
+                parts.extend(h3_dialogue[shot_index])
+                parts.append("说话人可见时口型跟随台词。现场其他人物保持闭嘴，以表情和动作回应。")
+
     else:
         parts.extend(f"镜头 {shot}（约 {at:g} 秒）："+rewrite_visual(video_prompt.without_overlays(note),shot-1)
                      for at,shot,note in beats)
-    if voices:parts.append("声线："+"；".join(f"{k}，{rewrite_visual(v)}" for k,v in voices.items()))
-    if cues:
+    if voices and not h3:parts.append("声线："+"；".join(f"{k}，{rewrite_visual(v)}" for k,v in voices.items()))
+    if h3:
+        synopsis=list(dict.fromkeys(h3_story or h3_fallback))
+        if not h3_story and len(synopsis)>3:
+            synopsis=[synopsis[0],synopsis[len(synopsis)//2],synopsis[-1]]
+        if synopsis:
+            parts.insert(1,video_prompt.H3_SUMMARY_PREFIX+" ".join(synopsis))
+    elif cues:
         parts.append(f"对白使用 {run['locale']}，按所列顺序自然完整说出引号内台词，可见说话人的口型跟随发音，画外对白沿用画外声。")
         windows={window["indices"][0]:window for window in flexible_dialogue(ep,timing_job,cues,run["locale"])} if override is None else {}
         grouped={index for window in windows.values() for index in window["indices"]}
@@ -963,7 +1089,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                     speaker=video_prompt.rewrite(line["speaker"],by_shot.get(line_shots[0],defaults))
                     if position and window["pauses"][position-1]>=1:
                         parts.append(f"此处停顿约 {window['pauses'][position-1]:g} 秒。")
-                    content=f"“{line['text']}”"
+                    content=dialogue_literal(line["text"])
                     if len(line_shots)==1:
                         parts.append(f"镜头 {line_shots[0]+1}内{speaker}说：{content}")
                     else:
@@ -974,16 +1100,20 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
             index=next((n for n in job["shots"] if ep["clips"][n]["start"]<=cue["start"]*media.FPS<
                         ep["clips"][n]["start"]+ep["clips"][n]["frames"]),None)
             speaker=video_prompt.rewrite(cue["speaker"],by_shot.get(index,defaults))
-            parts.append(f"{timing['at']:g} 秒开口，最晚在 {timing['finish_by']:g} 秒完整说完，{speaker}自然从容地说：“{cue['text']}”")
+            parts.append(f"{timing['at']:g} 秒开口，最晚在 {timing['finish_by']:g} 秒完整说完，"
+                         f"{speaker}自然从容地说："+dialogue_literal(cue["text"]))
         parts.append("把画面切点与说话者对齐，所有台词在有效画面内说完。说完末句后保持动作和环境声到切点。")
     else:
-        parts.append("本段只有环境声和分镜指定的动作声，保持无对白。")
+        if not h3:
+            parts.append("本段只有环境声和分镜指定的动作声，保持无对白。")
     amounts=currency.reference_amounts(images[key] for key in asset_ids)
-    if amounts:parts.append("画面金额："+"；".join(amounts))
+    if amounts:parts.append(("Visible amounts: " if h3 else "画面金额：")+"; ".join(amounts))
     parts.extend(rewrite_visual(video_prompt.without_overlays(note)) for note in notes)
     parts.append(brand_guide(run)+" Apply the same substitutions to any legacy quoted brand in spoken dialogue.")
     text="\n".join(parts)
     if override is not None:
+        if h3_family:
+            override=video_prompt.tag_h3_dialogue(override,run["locale"],spoken)
         if refresh_reference_guide or photo_tokens or slot in ep.get("shot_reference_edits",{}) or any(
             re.match(r"定稿参考："+video_prompt.REFERENCE+r"\s*对应",line) for line in override.splitlines()
         ):
@@ -1176,28 +1306,183 @@ def prepare_episode_prompts(run,ep,directory,*,gateway=False,refresh_durations=F
         job["real_time"]=slot not in ep.get("prompt_edits",{}) or ep.get("prompt_timebases",{}).get(slot)=="realtime"
         job["prompt"],_=job_request(run,ep,directory/ep["id"],job,i,cues,preview=True,gateway=gateway)
         job["prompt_format"]=VIDEO_PROMPT_FORMAT
+        if run["video_family"]=="minimax-h3":
+            job["h3_preview_format"]=H3_PREVIEW_FORMAT
     return bool(changed)
 
 
-def prepare_storyboard(run,directory,*,gateway=False,restored_plans=()):
+def prepare_storyboard(run,directory,*,gateway=False,restored_plans=(),analyze_segment=None):
     for ep in run["episodes"]:
         prepare_episode_prompts(run,ep,directory,gateway=gateway,preserve_timing=ep["id"] in restored_plans)
+        if analyze_segment:
+            for i,(job,cues) in enumerate(zip(ep["jobs"],dialogue_by_job(ep))):
+                if (job.get("task") or job.get("done") or job.get("h3_segment_draft")
+                        or prompt_slot(run["video_family"],job) in ep.get("prompt_edits",{})):
+                    continue
+                analyze_segment(ep,job,i,cues)
     run.update(state="storyboard_review",storyboard_format=STORYBOARD_FORMAT,missing=[],
                note="台词与分镜提示词已就绪，请审阅后确认是否生成视频。")
     run["board"]["revision"]+=1
 
 
+def h3_segment_inputs(run,ep,job,cues,references):
+    images=run["board"]["images"]
+    plan=output_timing(job,cues,run["locale"],full_timing=True)
+    shots,at=h3_segment.shot_windows(ep,job,plan)
+    dialogue=[dict(speaker=cue["speaker"],start=timing["at"],end=timing["finish_by"],
+                   tag=video_prompt.h3_dialogue_tag(cue["text"],run["locale"]))
+              for cue,timing in zip(cues,planned_dialogue(ep,plan,cues))]
+    asset_keys=list(dict.fromkeys([*job_assets(run,ep,job),
+                 *(ep["clips"][i]["keyframe"] for i in job["shots"] if ep["clips"][i].get("keyframe"))]))
+    return dict(shots=shots,duration_seconds=job["duration"],references=references,
+                versions={key:images[key].get("version") for key in asset_keys},
+                country=run["country"],locale=run["locale"],dialogue=dialogue),at
+
+
+def h3_reference_roles(run,references):
+    images=run["board"]["images"]
+    agent=run.get("agent") or {}
+    return {key:asset_merge.active_id(agent,images[key].get("parent") or key)
+            for entry in references for key in entry["asset_ids"] if images[key]["kind"]=="characters"}
+
+
+def h3_dialogue_bindings(run,cues,references,dialogue,roles):
+    pictures=defaultdict(set)
+    for entry in references:
+        for key in entry["asset_ids"]:
+            if role:=roles.get(key):
+                pictures[(entry["label"],entry["tiles"].get(key))].add(role)
+    by_role=defaultdict(list)
+    for (label,tile),owners in pictures.items():
+        if len(owners)==1:
+            by_role[next(iter(owners))].append(dict(label=label,tile=tile))
+    names=character_names.Names(run)
+    agent=run.get("agent") or {}
+    bound=[]
+    for cue,line in zip(cues,dialogue,strict=True):
+        role=cue.get("speaker_id") or names.speaker(cue["speaker"])[1]
+        refs=by_role.get(asset_merge.active_id(agent,role)) if role else None
+        bound.append(dict(line,speaker_references=refs) if refs else line)
+    return bound
+
+
+def analyze_h3_segment(run,ep,folder,job,i,cues,config,ask,*,sample_fps=None):
+    tiles={}
+    refs,names,associations,_=video_reference_plan(run,ep,folder,job,i,tiles=tiles)
+    entries=describe_references(run["video_family"],names,associations,tiles)
+    inputs,at=h3_segment_inputs(run,ep,job,cues,entries)
+    images=run["board"]["images"]
+    roles=h3_reference_roles(run,entries)
+    names=run.get("character_names",{})
+    context={key:value for key,value in inputs.items() if key not in {"references","versions"}}
+    context["dialogue"]=h3_dialogue_bindings(run,cues,entries,inputs["dialogue"],roles)
+    context["references"]=[
+        dict(label=entry["label"],role=entry["name"],assets=[
+            dict(kind=images[key]["kind"],role=video_asset_name(images[key]),tile=entry["tiles"].get(key),
+                 **({"character_name":name["name"]} if (name:=names.get(roles.get(key))) else {}))
+            for key in entry["asset_ids"]])
+        for entry in entries
+    ]
+    context["text_only_references"]=[note for key in inputs["versions"]
+                                     if (note:=video_reference_note(images[key]))]
+    context["brand_rules"]=brand_guide(run)
+    prompt=h3_segment.write_prompt(config,ask,folder/"source.mp4",context,refs,at,sample_fps)
+    job.update(prompt=direct_h3_submission(run,prompt,entries),
+               prompt_format=VIDEO_PROMPT_FORMAT,h3_preview_format=H3_PREVIEW_FORMAT,
+               h3_segment_draft=dict(prompt=prompt,inputs=inputs))
+
+
+def direct_h3_submission(run,text,references):
+    text=video_prompt.h3_dialogue_only(h3_segment.normalize_subject_labels(text))
+    images=run["board"]["images"]
+    has_location=any(images.get(key,{}).get("kind")=="settings" for ref in references for key in ref["asset_ids"])
+    has_dialogue=bool(video_prompt.spoken_quotes(text,h3=True))
+    rules=[
+        *video_prompt.h3_visual_rules(has_location=has_location,has_dialogue=has_dialogue),
+        "Omit subtitles, overlays, and watermarks from the references. Keep story-relevant in-world text on the object that carries it.",
+        video_prompt.H3_AUDIO_RULE,
+        video_prompt.H3_BRAND_RULE,
+        "Leave incidental objects unbranded. Keep any assigned fictional brand's exact spelling and emblem across shots.",
+        *(video_prompt.h3_brand_replacement(line) for line in brand_guide(run).splitlines()[1:]),
+    ]
+    marker=h3_segment.DETAIL.search(text).end()
+    body=text[marker:]
+    missing=[rule for rule in rules if rule not in body.partition("\noverall_soundscape:")[0]]
+    if not missing:
+        return text
+    return text[:marker].rstrip()+"\n"+"\n".join(missing)+"\n"+body.lstrip("\n")
+
+
+def h3_job_subject_definitions(run,ep,job,references):
+    referenced={key for ref in references for key in ref["asset_ids"]}
+    if not referenced:
+        return {}
+    start=job["start"]
+    end=start+job["frames"]
+    definitions={}
+    for index in job["shots"]:
+        clip=ep["clips"][index]
+        if clip["start"]>=end or clip["start"]+clip["frames"]<=start:
+            continue
+        readings=section_ranges(clip,start,end) or [(clip.get("source_reading") or {},end)]
+        for reading,_ in readings:
+            described=reading.get("subject_definitions") or {}
+            if described:
+                active=referenced.intersection(job_shot_assets(run,ep,job,index,reading.get("asset_ids")))
+                for key,description in described.items():
+                    if key in active and (clause:=video_prompt.h3_subject_clause(description)):
+                        definitions.setdefault(key,clause)
+    return definitions
+
+
+def submission_prompt(run,ep,job,text,references):
+    if run["video_family"]=="minimax-h3":
+        if h3_segment.is_prompt(text):
+            return direct_h3_submission(run,text,references)
+        keyframe=any(ep["clips"][index].get("keyframe") for index in job["shots"])
+        task_types="keyframe completion + reference generation" if keyframe else "reference generation"
+        definitions=h3_job_subject_definitions(run,ep,job,references)
+        return video_prompt.h3_submission(text,references,run["board"]["images"],
+                                          task_types=task_types,subject_definitions=definitions)
+    return text
+
+
 def render_job(manager,run,ep,folder,job,i,cues,svc):
-    if job.get("submitting"):
-        from .productions import UnknownSubmission
-        raise UnknownSubmission("请核对视频生成任务的受理状态")
+    if job.pop("submitting",None) and not job.get("task"):
+        from .render_services import SubmissionFailure
+        raise SubmissionFailure("上次视频生成请求未完成。可以重新生成。")
     if not job.get("task"):
         gateway=svc.profile.uses_seedance_asset_library()
         text,refs=job_request(run,ep,folder,job,i,cues,gateway=gateway)
         job["prompt"]=text
-        job["prompt_format"]=VIDEO_PROMPT_FORMAT
-        job["keep_generated_duration"]=True
         job["submitted_references"]=reference_entries(run,ep,folder,job,i,gateway=gateway)
+        text=submission_prompt(run,ep,job,text,job["submitted_references"])
+        if run["video_family"]=="minimax-h3" and [
+            video_prompt.dialogue_text(match) for match in video_prompt.spoken_quotes(text,h3=True)
+        ]!=[cue["text"] for cue in cues]:
+            raise Rejected("H3 提示词的 <d> 台词标记需与对白轨逐句对应。请在提示词编辑器核对台词后重试。")
+        if cues and run["video_family"]=="minimax-h3" and h3_segment.is_prompt(job["prompt"]):
+            entries=job["submitted_references"]
+            roles=h3_reference_roles(run,entries)
+            dialogue=h3_dialogue_bindings(run,cues,entries,cues,roles)
+            try:
+                h3_segment.validate_dialogue_speakers(text,dialogue)
+            except ModelTextError as exc:
+                raise Rejected("H3 提示词的说话人与对白轨不一致。请重新解析本段分镜后再生成。 "+str(exc)) from exc
+        self_hosted_h3=run["video_family"]=="minimax-h3" and svc.profile.video_protocol()=="h3-comfyui"
+        job.pop("h3_prompt_model",None)
+        job.pop("submitted_motion_guide",None)
+        job["submitted_prompt"]=text
+        audio_options={}
+        if self_hosted_h3:
+            job["submitted_audio"]="generate"
+            audio_options["audio"]=job["submitted_audio"]
+        else:
+            job.pop("submitted_audio",None)
+        job["prompt_format"]=VIDEO_PROMPT_FORMAT
+        if run["video_family"]=="minimax-h3":
+            job["h3_preview_format"]=H3_PREVIEW_FORMAT
+        job["keep_generated_duration"]=True
         job["submitted_shot_assets"]={str(n):job_shot_assets(run,ep,job,n) for n in job["shots"]}
         images=run["board"]["images"]
         job["submitted_asset_versions"]={key:images[key]["version"] for shot in job["submitted_shot_assets"].values()
@@ -1211,7 +1496,8 @@ def render_job(manager,run,ep,folder,job,i,cues,svc):
             run["note"]="Seedance 参考图已就绪，正在生成分段视频。"
         w,h=ep["width"],ep["height"]
         ratio=min(((16,9),(9,16),(4,3),(3,4),(1,1),(21,9)),key=lambda r:abs(math.log((w/h)/(r[0]/r[1]))))
-        manager.submit_once(run,job,"task",lambda:svc.submit_video(text,refs,job["duration"],f"{ratio[0]}:{ratio[1]}"))
+        aspect=f"{ratio[0]}:{ratio[1]}"
+        manager.submit_once(run,job,"task",lambda:svc.submit_video(text,refs,job["duration"],aspect,**audio_options))
     try:
         url=svc.await_video(job["task"])
     except Rejected:
@@ -1221,7 +1507,8 @@ def render_job(manager,run,ep,folder,job,i,cues,svc):
     svc.download(url,raw)
     try:
         frames=conform_av(raw,folder/f"native-{i}.mp4",ep,job["frames"],job["duration"],
-                          real_time=job.get("real_time",False),keep_duration=job.get("keep_generated_duration",False))
+                          real_time=job.get("real_time",False),keep_duration=job.get("keep_generated_duration",False),
+                          audio_mode=job.get("submitted_audio","generate"))
     except (ValueError,subprocess.CalledProcessError) as exc:
         job.pop("task",None)
         raise ServiceFailure("模型输出的音频、画面或时长不完整，请重试此生成段。") from exc
@@ -1247,14 +1534,18 @@ def render_job(manager,run,ep,folder,job,i,cues,svc):
     manager.save(run)
 
 
-def conform_av(source,dest,ep,frames,requested,*,real_time=False,keep_duration=False):
+def conform_av(source,dest,ep,frames,requested,*,real_time=False,keep_duration=False,audio_mode="generate"):
     streams=media.probe(source,"-show_streams")["streams"]
     video=next((s for s in streams if s["codec_type"]=="video"),{})
     audio=next((s for s in streams if s["codec_type"]=="audio"),{})
     duration=float(video.get("duration") or 0)
     audio_duration=float(audio.get("duration") or 0)
-    if abs(duration-requested)>.45 or not audio or audio_duration<duration-.45:
+    if duration<=0 or abs(duration-requested)>.45:
+        raise ValueError("incomplete video")
+    if audio_mode=="generate" and (not audio or audio_duration<duration-.45):
         raise ValueError("incomplete audio/video")
+    if audio_mode=="none" and audio:
+        raise ValueError("unexpected generated audio")
     if keep_duration:
         if audio_duration>duration+.45:
             raise ValueError("unexpected audio duration")
@@ -1263,25 +1554,28 @@ def conform_av(source,dest,ep,frames,requested,*,real_time=False,keep_duration=F
     target=frames/media.FPS
     if real_time and not keep_duration and duration+1/media.FPS<target:raise ValueError("missing active picture")
     playback=1 if real_time else target/duration
-    speed=1/playback
-    tempos=[]
-    while speed>2:
-        tempos.append("atempo=2")
-        speed/=2
-    if speed!=1:
-        tempos.append(f"atempo={speed:.8f}")
     with TemporaryDirectory(dir=dest.parent) as tmp:
         video=Path(tmp)/"picture.mp4"
-        audio=Path(tmp)/"voice.m4a"
         media.ffmpeg(["-i",str(source),"-an","-vf",
             f"setpts=(PTS-STARTPTS)*{playback:.9f},fps=24,setsar=1,tpad=stop_mode=clone:stop_duration=0.5",
             "-frames:v",str(frames),"-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p"],video)
-        media.ffmpeg(["-i",str(source),"-vn","-af",",".join([*tempos,"apad=pad_dur=0.25"]),
-            "-t",str(target),"-c:a","aac","-ar","48000","-ac","2"],audio)
-        media.ffmpeg(["-i",str(video),"-i",str(audio),"-map","0:v:0","-map","1:a:0","-c","copy"],dest)
-    streams=media.probe(dest,"-show_streams")["streams"]
-    if int(next(s for s in streams if s["codec_type"]=="video")["nb_frames"])!=frames:
-        raise ValueError("incorrect frame count")
+        streams=media.probe(video,"-select_streams","v:0","-show_streams")["streams"]
+        if int(streams[0]["nb_frames"])!=frames:
+            raise ValueError("incorrect frame count")
+        if audio_mode=="none":
+            video.replace(dest)
+        else:
+            speed=1/playback
+            tempos=[]
+            while speed>2:
+                tempos.append("atempo=2")
+                speed/=2
+            if speed!=1:
+                tempos.append(f"atempo={speed:.8f}")
+            voice=Path(tmp)/"voice.m4a"
+            media.ffmpeg(["-i",str(source),"-vn","-af",",".join([*tempos,"apad=pad_dur=0.25"]),
+                "-t",str(target),"-c:a","aac","-ar","48000","-ac","2"],voice)
+            media.ffmpeg(["-i",str(video),"-i",str(voice),"-map","0:v:0","-map","1:a:0","-c","copy"],dest)
     return frames
 
 
@@ -1311,28 +1605,53 @@ def render(manager,run,ep,folder,services):
 def assemble_takes(inputs,episode,out):
     parts=[]
     for file,frames in inputs:
-        stream=media.probe(file,"-select_streams","v:0","-show_entries","stream=width,height")["streams"][0]
-        parts.append((file,(stream["width"],stream["height"]),frames))
+        streams=media.probe(file,"-show_entries","stream=codec_type,width,height")["streams"]
+        video=next(stream for stream in streams if stream["codec_type"]=="video")
+        has_audio=any(stream["codec_type"]=="audio" for stream in streams)
+        parts.append((file,(video["width"],video["height"]),frames,has_audio))
+    all_audio=all(part[3] for part in parts)
+    any_audio=any(part[3] for part in parts)
     # Keep individual takes at their native size. Match mixed versions for concatenation.
-    canvas=max((size for _,size,_ in parts),key=lambda size:size[0]*size[1])
+    canvas=max((size for _,size,_,_ in parts),key=lambda size:size[0]*size[1])
     with TemporaryDirectory(dir=out.parent) as tmp:
         work=Path(tmp)
         files=[]
-        for i,(file,size,frames) in enumerate(parts):
+        sounds=[]
+        offset=0
+        for i,(file,size,frames,has_audio) in enumerate(parts):
             name=f"part-{i}.mp4"
             converted=work/name
             if size!=canvas:
                 w,h=canvas
-                media.ffmpeg(["-i",str(file),"-vf",f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                mapping=["-map","0:v:0"]+(["-map","0:a:0"] if all_audio else [])
+                media.ffmpeg(["-i",str(file),*mapping,"-vf",f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
                               "-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p","-c:a","copy"],converted)
+            elif has_audio and not all_audio:
+                media.ffmpeg(["-i",str(file),"-map","0:v:0","-c:v","copy"],converted)
             else:
                 converted.hardlink_to(file)
+            if has_audio and not all_audio:
+                audio_name=f"audio-{i}.m4a"
+                media.ffmpeg(["-i",str(file),"-map","0:a:0","-c:a","copy"],work/audio_name)
+                sounds.append((offset,audio_name))
             files.append(f"file '{name}'\nduration {frames/media.FPS:.9f}\n")
+            offset+=frames
         listing=work/"concat.txt"
         listing.write_text("".join(files))
         merged=work/"merged.mp4"
-        total_frames=sum(frames for _,_,frames in parts)
-        media.ffmpeg(["-f","concat","-safe","1","-i",str(listing),"-map","0:v:0","-map","0:a:0",
-                      "-c:v","copy","-c:a","aac","-af","aresample=async=1:first_pts=0","-t",str(total_frames/media.FPS)],merged)
-        media.verify_output(merged,dict(episode,frames=total_frames,audio=True))
+        arguments=["-f","concat","-safe","1","-i",str(listing)]
+        audio_options=[]
+        if all_audio:
+            audio_options=["-map","0:a:0","-c:a","aac","-af","aresample=async=1:first_pts=0"]
+        elif sounds:
+            # Preserve dialogue packet timestamps across video-only takes without synthesizing audio.
+            audio_list=work/"audio.txt"
+            entries=[]
+            for (at,name),(next_at,_) in zip(sounds,sounds[1:]):
+                entries.append(f"file '{name}'\nduration {(next_at-at)/media.FPS:.9f}\n")
+            audio_list.write_text("".join(entries)+f"file '{sounds[-1][1]}'\n")
+            arguments+=["-itsoffset",str(sounds[0][0]/media.FPS),"-f","concat","-safe","1","-i",str(audio_list)]
+            audio_options=["-map","1:a:0","-c:a","copy"]
+        media.ffmpeg([*arguments,"-map","0:v:0","-c:v","copy",*audio_options,"-t",str(offset/media.FPS)],merged)
+        media.verify_output(merged,dict(episode,frames=offset,audio=any_audio))
         merged.replace(out)

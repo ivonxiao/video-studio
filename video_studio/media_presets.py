@@ -17,6 +17,13 @@ class PresetConnection(StrictModel):
     image_provider: Literal["seedream", "gpt-image"] | None = None
     video_protocol: VideoProtocol | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_h3_motion_mode(cls, values):
+        if isinstance(values,dict) and "h3_motion_mode" in values:
+            return {key:value for key,value in values.items() if key!="h3_motion_mode"}
+        return values
+
 
 class PresetSave(StrictModel):
     kind: MediaKind
@@ -39,6 +46,8 @@ class PresetSave(StrictModel):
         if (self.kind == "image") != (self.connection.image_provider is not None):
             raise ValueError("请为图片配置选择接口类型")
         protocol=self.connection.video_protocol
+        if protocol=="h3-comfyui" and self.family=="minimax-h3":
+            return self
         if protocol and (self.kind!="video" or protocol not in {"ark","openrouter",MODELS[self.family].connection}):
             raise ValueError("接口协议与模型系列不匹配")
         return self

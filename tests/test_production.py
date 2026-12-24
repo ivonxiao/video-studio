@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
@@ -17,11 +17,11 @@ import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 from video_studio.admin import create_app
-from video_studio import currency, native_av, render_media, storyboard
+from video_studio import currency, native_av, render_media, storyboard, video_work
 from video_studio.media_presets import PresetSave
 from video_studio.projects import ProjectStore
-from video_studio.productions import Production, UnknownSubmission
-from video_studio.render_services import ImageRejected, MediaProfile, MediaServices, Rejected, ServiceFailure
+from video_studio.productions import Production
+from video_studio.render_services import ImageRejected, MediaProfile, MediaServices, Rejected, ServiceFailure, SubmissionFailure
 
 
 def make_source(file,audio,duration=2.5,frequency=440):
@@ -592,10 +592,168 @@ class ProductionTest(unittest.TestCase):
         offsets=samples(dict(start=50,frames=720,internal_cuts=[215,624]))
         self.assertEqual((len(offsets),offsets[0],offsets[-1]),(16,0,719))
         self.assertTrue({164,165,573,574}.issubset(offsets))
+        h3_offsets=samples(dict(start=2042,frames=296),4,preserve_rate=True)
+        self.assertEqual((len(h3_offsets),h3_offsets[0],h3_offsets[-1]),(51,0,295))
+        self.assertLessEqual(max(b-a for a,b in zip(h3_offsets,h3_offsets[1:])),6)
+        cut_offsets=samples(dict(start=2042,frames=296,internal_cuts=[2049,2055]),4,preserve_rate=True)
+        self.assertTrue(set(h3_offsets)|{6,7,12,13}<=set(cut_offsets))
         frames=[np.full((100,130,3),n,dtype=np.uint8) for n in range(10)]
         grid=source_shots.sample_grid(frames,range(10))
         self.assertEqual(grid.shape,(369,520,3))
         self.assertEqual((int(grid[24,0,0]),int(grid[147,0,0])),(0,4))
+
+    def test_storyboard_continuity_uses_boundary_frame_and_reaches_h3(self):
+        from video_studio import source_shots
+
+        clips=[dict(start=n*4,frames=4) for n in range(3)]
+        job=dict(start=0,frames=12,duration=3,shots=[0,1,2],asset_ids=[],real_time=True)
+        ep=dict(id="episode",position=1,clips=clips,jobs=[job])
+        run=dict(country="US",locale="en",video_family="minimax-h3",episodes=[ep],
+                 board=dict(images={}),agent=dict(assets=[],staging=[]))
+        transitions={1:"continuous",2:"cut",3:"continuous"}
+        batches={}
+
+        def ask(config,instructions,payload,pictures,schema):
+            rows=payload["shot_list"]
+            self.assertEqual(payload["description_language"],"English")
+            self.assertIn("MiniMax H3 Ref2VA",instructions)
+            batches[rows[0]["shot"]]=(rows,[caption for caption,_ in pictures])
+            return schema.model_validate(dict(shots=[dict(shot=row["shot"],
+                transition_from_previous=transitions[row["shot"]],camera="The camera tracks left with the subject.",
+                change="The subject turns beside the door. The sign reads “入口”." if row["shot"]==1 else "The subject quickly exits frame.")
+                for row in rows]),context=payload)
+
+        with TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            (directory/ep["id"]).mkdir()
+            make_source(directory/ep["id"]/"source.mp4",False,duration=1)
+            with patch.object(source_shots,"MAX_BATCH_SAMPLES",8):
+                source_shots.prepare(None,run,directory,None,ask,checkpoint=False,sample_fps=4)
+            editor,_=native_av.job_request(run,ep,directory,job,0,[],preview=True)
+            prompt=native_av.submission_prompt(run,ep,job,editor,[])
+
+        self.assertEqual([[row["shot"] for row in batches[n][0]] for n in sorted(batches)],[[1,2],[3]])
+        self.assertFalse(batches[1][0][0]["compare_with_previous"])
+        self.assertFalse(batches[1][0][1]["previous_frame_in_grid"])
+        self.assertTrue(batches[3][0][0]["previous_frame_in_grid"])
+        self.assertIn("PREV is the previous shot's last frame",batches[3][1][0])
+        self.assertIsNone(clips[0]["source_reading"]["transition_from_previous"])
+        self.assertIn("[Shot 2] At ",prompt)
+        self.assertTrue(any(line.startswith("At ") for line in prompt.splitlines()))
+        self.assertNotIn("[Shot 3]",prompt)
+        self.assertNotIn("切到下一镜",prompt)
+        self.assertIn("The camera tracks left with the subject.",prompt)
+        self.assertIn("The sign reads “入口”.",prompt)
+        self.assertNotIn("<d>",prompt)
+        self.assertFalse(source_shots.needs_reading(clips[0],"minimax-h3"))
+        old_clip=dict(source_reading={"sections":[{"camera":"左移跟随人物"}]})
+        self.assertTrue(source_shots.needs_reading(old_clip,"minimax-h3"))
+        self.assertFalse(source_shots.needs_reading(old_clip,"wan3"))
+
+    def test_storyboard_text_recovers_optional_fields_and_checks_shot_numbers(self):
+        from video_studio.source_shots import SourceShots
+
+        context=dict(description_language="English",
+                     shot_list=[dict(shot=38,seconds=[0,.25,.5,.75],possible_assets=[{"number":1},{"number":2}])])
+        reading=SourceShots.parse_model_text(
+            "## Shot 38\n**Transition:** continuous\n"
+            "### Section 1\nVisible assets：<Asset 1>, <Asset 2>, <Asset 99>\n"
+            "**Opening**: <Asset 1> holds <Asset 2>.\n"
+            "Asset 1: A customer walking to the door.\n"
+            "- Asset 2: the ceramic cup shown in {reference}\n"
+            "Asset 99: the candidate shown in {reference}\n"
+            "Section 3\nChange: <Asset 1> sets <Asset 2> on the counter.\n"
+            "The cup remains still after release.\n"
+            "Hard cut: yes\n"
+            "Section 9\nOpening: Invalid sample position.\n",context)
+        shot,=reading.shots
+        self.assertEqual(shot.transition_from_previous,"continuous")
+        first,second=shot.sections
+        self.assertEqual(first.visible_assets,[1,2])
+        self.assertEqual([(definition.asset,definition.description) for definition in first.subject_definitions],
+                         [(2,"the ceramic cup shown in {reference}")])
+        self.assertEqual((second.first_sample,second.hard_cut,second.visible_assets),(3,True,[1,2]))
+        self.assertTrue(second.change.endswith("The cup remains still after release."))
+        inline=SourceShots.parse_model_text("1. Shot 38: The cup remains on the counter.\nClosing: none",context)
+        self.assertEqual(inline.shots[0].change,"The cup remains on the counter.")
+        self.assertEqual(inline.shots[0].closing,"")
+        with self.assertRaisesRegex(ValueError,"shots 38"):
+            SourceShots.parse_model_text("Shot 39\nOpening: This is a different shot.",context)
+
+    def test_h3_dense_storyboard_sheets_preserve_frame_numbers_across_pages(self):
+        from video_studio import source_shots
+
+        clips=[dict(start=i*96,frames=96) for i in range(2)]
+        ep=dict(id="episode",position=1,clips=clips)
+        run=dict(video_family="minimax-h3",episodes=[ep],agent=dict(assets=[]))
+        captions={}
+
+        def ask(_config,instructions,context,pictures,schema):
+            self.assertEqual(len(context["shot_list"]),1)
+            shot=context["shot_list"][0]
+            self.assertEqual(len(shot["seconds"]),17)
+            self.assertIn("continuous cell numbers",instructions)
+            captions[shot["shot"]]=[caption for caption,_ in pictures]
+            return schema.model_validate({"shots":[dict(shot=shot["shot"],sections=[
+                dict(first_sample=1,opening="The clerk holds a cup."),
+                dict(first_sample=13,change="The clerk sets the cup on the counter."),
+            ])]},context=context)
+
+        with TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            (directory/ep["id"]).mkdir()
+            make_source(directory/ep["id"]/"source.mp4",False,duration=8)
+            with patch.object(source_shots,"MAX_BATCH_SHOTS",3):
+                source_shots.prepare(None,run,directory,None,ask,checkpoint=False,sample_fps=4)
+
+        self.assertIn("cells 1–12 of 17",captions[1][0])
+        self.assertIn("cells 13–17 of 17",captions[1][1])
+        self.assertIn("cells 1–11 of 17",captions[2][0])
+        self.assertIn("PREV is the previous shot's last frame",captions[2][0])
+        self.assertIn("cells 12–17 of 17",captions[2][1])
+        for clip in clips:
+            self.assertEqual(clip["source_reading"]["sections"][1]["start"],
+                             clip["start"]+source_shots.sample_offsets(clip,4)[12])
+
+    def test_h3_long_shot_keeps_sampling_and_combines_request_windows(self):
+        from video_studio import source_shots
+
+        clip=dict(start=0,frames=96)
+        ep=dict(id="episode",position=1,clips=[clip])
+        run=dict(video_family="minimax-h3",episodes=[ep],agent=dict(assets=[]))
+        calls=[]
+
+        def ask(_config,instructions,context,pictures,schema):
+            row,=context["shot_list"]
+            calls.append((row,[caption for caption,_ in pictures]))
+            self.assertIn("one sentence for each distinct visible beat",instructions)
+            self.assertLessEqual(len(row["seconds"])+int(row["previous_frame_in_grid"]),13)
+            if len(calls)==1:
+                observed=dict(opening="A cup sits on the counter.",sections=[
+                    dict(first_sample=1,opening="A cup sits on the counter."),
+                    dict(first_sample=4,change="Someone moves the cup to the right."),
+                ])
+            else:
+                observed=dict(transition_from_previous="continuous",change="The cup stops at the edge.",
+                              closing="The cup rests on the counter edge.")
+            return schema.model_validate(dict(shots=[dict(shot=1,**observed)]),context=context)
+
+        with TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            (directory/ep["id"]).mkdir()
+            make_source(directory/ep["id"]/"source.mp4",False,duration=4)
+            with patch.object(source_shots,"MAX_BATCH_SAMPLES",13):
+                source_shots.prepare(None,run,directory,None,ask,checkpoint=False,sample_fps=4)
+
+        offsets=source_shots.sample_offsets(clip,4,preserve_rate=True)
+        self.assertEqual([t for row,_ in calls for t in row["seconds"]],
+                         [round(offset/24,3) for offset in offsets])
+        self.assertIn("PREV is the preceding frame within the same shot",calls[1][1][0])
+        self.assertIsNone(clip["source_reading"]["transition_from_previous"])
+        sections=clip["source_reading"]["sections"]
+        self.assertEqual([part["start"] for part in sections],[0,offsets[3],offsets[9]])
+        self.assertFalse(sections[-1]["hard_cut"])
+        self.assertEqual(sections[-1]["change"],"The cup stops at the edge.")
 
     def test_video_prompt_preserves_a_verified_cut_inside_an_existing_shot(self):
         reading=dict(camera="同一场景的两个角度",after_cut_camera="背后反打",
@@ -610,6 +768,447 @@ class ProductionTest(unittest.TestCase):
         self.assertIn("老人离座，起身后从背后反打",prompt)
         tail=dict(job,start=72,frames=24)
         self.assertEqual(native_av.timeline(ep,tail)[0]["camera"],"背后反打")
+
+    def test_self_hosted_h3_submits_the_formatted_prompt_with_only_pictures(self):
+        run=dict(video_family="minimax-h3",board=dict(images={}),segment_request=dict(h3_depth_guide=True))
+        episode=dict(width=1344,height=768,clips=[{}])
+        job=dict(shots=[0],duration=4,h3_prompt_model="old-rewriter",submitted_motion_guide=dict(kind="h3_depth_aligned"))
+        path=Path("reference.png")
+        manager=SimpleNamespace(
+            submit_once=lambda run,job,field,send:job.update({field:send()}),
+        )
+        service=SimpleNamespace(
+            profile=SimpleNamespace(uses_seedance_asset_library=lambda:False,video_protocol=lambda:"h3-comfyui",
+                                    h3_motion_mode="aligned"),
+            submit_video=Mock(return_value="h3-task"),
+            await_video=Mock(side_effect=RuntimeError("provider mocked after submission")),
+        )
+        with patch.object(native_av,"job_request",return_value=("Editor draft",[path])), \
+                patch.object(native_av,"reference_entries",return_value=[{"label":"<Picture 1>"}]), \
+                patch.object(native_av,"submission_prompt",return_value="Original H3 prompt"), \
+                patch.object(native_av,"job_shot_assets",return_value=[]), \
+                self.assertRaisesRegex(RuntimeError,"provider mocked"):
+            native_av.render_job(manager,run,episode,Path("."),job,0,[],service)
+        service.submit_video.assert_called_once_with("Original H3 prompt",[path],4,"16:9",audio="generate")
+        self.assertEqual(job["submitted_audio"],"generate")
+        self.assertEqual(job["submitted_prompt"],"Original H3 prompt")
+        self.assertEqual(job["prompt"],"Editor draft")
+        self.assertNotIn("h3_prompt_model",job)
+        self.assertNotIn("submitted_motion_guide",job)
+
+    def test_h3_depth_guide_uploads_exact_silent_segment_separately_from_pictures(self):
+        from video_studio import h3_comfyui
+
+        profile=MediaProfile(video_family="minimax-h3",minimax_protocol="h3-comfyui",
+                             minimax_model="MiniMax-H3",minimax_base="http://127.0.0.1:8188")
+        service=MediaServices(profile,{"minimax":"test-key"})
+        requests=[]
+        task=str(uuid4())
+
+        def respond(url,**kwargs):
+            if url.endswith("/upload/image"):
+                name,content,media_type=kwargs["files"]["image"]
+                requests.append((name,media_type))
+                if media_type=="video/mp4":
+                    self.assertEqual(content.read(),guide.read_bytes())
+                return httpx.Response(200,json=dict(name=name,subfolder=""))
+            node=kwargs["json"]["prompt"]["14"]
+            requests.append((node["class_type"],json.loads(node["inputs"]["request"])))
+            return httpx.Response(200,json=dict(prompt_id=task))
+
+        with TemporaryDirectory() as tmp,patch("video_studio.render_services.httpx.post",side_effect=respond):
+            folder=Path(tmp)
+            source=folder/"source.mp4"
+            guide=folder/"guide.mp4"
+            picture=folder/"ref.png"
+            make_source(source,True,duration=2)
+            cv2.imwrite(str(picture),np.zeros((16,16,3),dtype=np.uint8))
+            h3_comfyui.cut_motion_guide(source,guide,start=9,frames=30)
+            streams=render_media.probe(guide,"-show_streams")["streams"]
+            self.assertEqual([(s["codec_type"],s.get("nb_frames")) for s in streams],[("video","30")])
+            self.assertEqual(streams[0]["duration"],"1.250000")
+            prompt=h3_comfyui.motion_prompt("detailed_description:\n[Shot 1] A curtain moves.")
+            self.assertEqual(service.submit_video(prompt,[picture],4,"9:16",motion_guide=guide,audio="none"),task)
+            self.assertEqual([entry[1] for entry in requests[:2]],["image/png","video/mp4"])
+            node,payload=requests[2]
+            self.assertEqual(node,"DramaShiftH3Depth")
+            self.assertEqual(payload["version"],"vda-vits-tela4-v2")
+            self.assertEqual(payload["images"],[requests[0][0]])
+            self.assertEqual(payload["clip"],requests[1][0])
+            self.assertEqual(payload["prompt"],prompt)
+            self.assertEqual(payload["audio"],"none")
+            self.assertEqual(service.submit_video(prompt,[picture],4,"9:16",motion_guide=guide,aligned_motion=True),task)
+            self.assertEqual(requests[-1][0],"DramaShiftH3AlignedDepth")
+            self.assertEqual(requests[-1][1]["clip"],requests[1][0])
+            self.assertEqual(requests[-1][1]["audio"],"generate")
+            aligned=folder/"aligned.mp4"
+            expected=h3_comfyui.output_frames(4)
+            self.assertEqual(h3_comfyui.cut_motion_guide(source,aligned,start=9,frames=30,aligned_duration=4,
+                time_points=[(9/24,0),(24/24,3),(39/24,4)]),expected)
+            aligned_stream,=render_media.probe(aligned,"-show_streams")["streams"]
+            self.assertEqual((aligned_stream["nb_frames"],aligned_stream["avg_frame_rate"]),(str(expected),"24/1"))
+            self.assertEqual(service.submit_video("Same shot",[picture],4,"9:16"),task)
+            self.assertEqual(requests[-1][0],"DramaShiftH3References")
+            self.assertNotIn("clip",requests[-1][1])
+
+    def test_legacy_h3_motion_modes_are_ignored_by_presets_and_task_snapshots(self):
+        from video_studio import media_presets
+
+        preset=PresetSave(kind="video",family="minimax-h3",name="H3",
+                          connection=dict(model="MiniMax-H3",base_url="http://127.0.0.1:8188",
+                                          video_protocol="h3-comfyui",h3_motion_mode="aligned"))
+        configured=preset.connection_profile()
+        fields,_=media_presets.snapshot(configured,"video","minimax-h3")
+        self.assertNotIn("h3_motion_mode",fields)
+        old_fields=dict(fields,h3_motion_mode="aligned")
+        old_profile=MediaProfile.model_validate(old_fields)
+        selected=old_profile.for_production(dict(video_family="minimax-h3",video_configuration=dict(settings=old_fields)))
+        snapshot=selected.video_snapshot()
+        self.assertNotIn("h3_motion_mode",snapshot)
+        restored=selected.for_video_task(dict(snapshot,h3_motion_mode="reference"))
+        self.assertEqual(restored.video_snapshot(),snapshot)
+        self.assertNotIn("h3_motion_mode",vars(restored))
+
+    def test_h3_dialogue_uses_marked_cues_even_when_the_same_text_is_visible(self):
+        from video_studio import video_prompt
+
+        visual='镜头 1：At the entrance, “开门” is visible in the corner of the glass.'
+        tag=video_prompt.h3_dialogue_tag("开门","zh")
+        prompt=video_prompt.h3_submission(f"{visual}\nThe host says, {tag}")
+        self.assertIn('“开门” is visible',prompt)
+        self.assertEqual(prompt.count(tag),1)
+
+        legacy=f'{visual}\nThe host says, “开门”'
+        self.assertEqual(video_prompt.tag_h3_dialogue(legacy,"zh",("开门",)),legacy)
+        unambiguous=f'{visual}\nThe host responds, “请进”'
+        migrated=video_prompt.tag_h3_dialogue(unambiguous,"zh",("请进",))
+        cues=[{"text":"原台词"}]
+        self.assertTrue(native_av.sync_prompt_dialogue(migrated,cues,h3=True))
+        self.assertEqual(cues[0]["text"],"请进")
+
+        match,=video_prompt.spoken_quotes(migrated,h3=True)
+        revised=video_prompt.replace_spoken_quote(migrated,match,"A & B")
+        self.assertIn('“开门” is visible',revised)
+        self.assertTrue(native_av.sync_prompt_dialogue(revised,cues,h3=True))
+        self.assertEqual(cues[0]["text"],"A & B")
+
+    def test_source_asset_labels_are_bound_in_h3_actions_and_summary(self):
+        from video_studio import source_shots
+
+        assets=[dict(candidate=key,name=name,kind=kind,status="approved",version=str(uuid4()))
+                for key,name,kind in (("visitor","访客","characters"),("host","主人","characters"),
+                                      ("hall","前厅","settings"))]
+        images={item["candidate"]:item for item in assets}
+        clip=dict(start=0,frames=24,asset_ids=["visitor","host","hall"])
+        job=dict(start=0,frames=24,duration=3,shots=[0],asset_ids=["hall","host","visitor"],real_time=True)
+        episode=dict(id="episode",position=1,clips=[clip],jobs=[job])
+        run=dict(country="US",locale="en",video_family="minimax-h3",episodes=[episode],
+                 agent=dict(assets=assets,staging=[]),board=dict(images=images))
+
+        def ask(config,instructions,context,pictures,schema):
+            self.assertIn("For subject_definitions",instructions)
+            self.assertIn("the side occupied by the camera",instructions)
+            self.assertIn("amplitude when meaningful",instructions)
+            self.assertIn("accelerating, or decelerating movement when visible",instructions)
+            self.assertIn("focal-length changes",instructions)
+            return schema.parse_model_text(
+                "Shot 1\nVisible assets: 1, 2, 3\n"
+                "Camera: The camera slowly tracks forward with <Asset 1> from the entrance of <Asset 3>, tightening from a wide shot to a medium shot.\n"
+                "Opening: <Asset 1> stands on screen left. <Asset 2> stands on screen right.\n"
+                "Change: <Asset 1> follows <Asset 2> into <Asset 3>.\n"
+                "Story: <Asset 1> follows <Asset 2> into <Asset 3>.\n"
+                "Asset 1: the visitor whose appearance and clothing come from {reference}\n"
+                "Asset 2: the host whose appearance comes from {reference}\n"
+                "Asset 3: the shop entrance whose layout comes from {reference}\n"
+                "Asset 4: An unused candidate.\n",context)
+
+        with TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            folder=directory/episode["id"]
+            folder.mkdir()
+            make_source(folder/"source.mp4",False,duration=1)
+            source_shots.prepare(None,run,directory,None,ask,checkpoint=False,sample_fps=4)
+            editor,_=native_av.job_request(run,episode,folder,job,0,[],preview=True)
+            references=native_av.reference_entries(run,episode,folder,job,0)
+            prompt=native_av.submission_prompt(run,episode,job,editor,references)
+
+        self.assertEqual(clip["source_reading"]["reference_text"]["change"],
+                         "<AssetID visitor> follows <AssetID host> into <AssetID hall>.")
+        self.assertEqual(clip["source_reading"]["subject_definitions"]["visitor"],
+                         "the visitor whose appearance and clothing come from {reference}")
+        definitions=prompt.split("\nsummary:",1)[0].splitlines()[1:]
+        self.assertEqual(definitions,[
+            "<Subject 1> is the shop entrance whose layout comes from <Picture 1>.",
+            "<Subject 2> is the host whose appearance comes from <Picture 2>.",
+            "<Subject 3> is the visitor whose appearance and clothing come from <Picture 3>.",
+        ])
+        self.assertIn("summary:\n[reference generation] <Subject 3> follows <Subject 2> into <Subject 1>.",prompt)
+        self.assertIn("<Subject 2> (appears in [Shot 1]): fully_preserved",prompt)
+        self.assertIn("The camera slowly tracks forward with <Picture 3> from the entrance of <Picture 1>, "
+                      "tightening from a wide shot to a medium shot.",prompt)
+        self.assertIn("<Picture 3> follows <Picture 2> into <Picture 1>.",prompt)
+        self.assertIn("Use location references for the layout and set dressing.",prompt)
+        self.assertIn("Follow each shot's camera placement and framing.",prompt)
+        self.assertIn("Keep frame-edge entrances within the established space.",prompt)
+        self.assertNotIn("<Asset",prompt)
+        self.assertNotIn("本镜使用",prompt)
+        self.assertNotIn("画内现场人物只限",prompt)
+        self.assertNotIn("目标市场",prompt)
+        self.assertIn("overall_soundscape: N/A",prompt)
+        self.assertNotIn("Scene ambience and sounds synchronized with visible actions",prompt)
+        self.assertIn("non_diegetic_music: N/A",prompt)
+
+        cues=[dict(start=.15,end=.8,text="Come in.",speaker="主人")]
+        spoken,_=native_av.job_request(run,episode,folder,job,0,cues,preview=True)
+        spoken_prompt=native_av.submission_prompt(run,episode,job,spoken,references)
+        self.assertIn("<d>[English] Come in.</d>",spoken_prompt)
+        self.assertIn("overall_soundscape: N/A",spoken_prompt)
+        self.assertNotIn("目标市场",spoken_prompt)
+        self.assertIn("Speak only the scripted lines within their marked time windows.",spoken_prompt)
+        self.assertNotIn("No dialogue",spoken_prompt)
+
+        clip["source_reading"]=dict(camera="固定机位。",change="访客回头并走到右边。")
+        legacy,_=native_av.job_request(run,episode,folder,job,0,[],preview=True)
+        legacy_prompt=native_av.submission_prompt(run,episode,job,legacy,references)
+        self.assertIn("<Picture 3>回头并走到右边。",legacy_prompt)
+        self.assertNotIn("subject_definitions:",legacy_prompt)
+
+    def test_h3_legacy_shot_with_bound_cast_keeps_characters_in_frame(self):
+        assets=[dict(candidate="clerk",name="Jordan Rivera",kind="characters"),
+                dict(candidate="cup",name="Cup",kind="props")]
+        images={asset["candidate"]:dict(asset,status="approved",version=str(uuid4())) for asset in assets}
+        clips=[
+            dict(start=0,frames=48,asset_ids=["clerk"],
+                 source_reading=dict(camera="Wide full-body shot.",change="A person walks across the shop.")),
+            dict(start=48,frames=48,asset_ids=["cup"],
+                 source_reading=dict(camera="Hands only, at the counter.",change="The cup is placed on the counter.")),
+        ]
+        job=dict(start=0,frames=96,duration=4,shots=[0,1],asset_ids=["clerk","cup"],real_time=True)
+        ep=dict(id="episode",clips=clips,jobs=[job])
+        run=dict(country="US",locale="en",video_family="minimax-h3",board=dict(images=images),
+                 agent=dict(assets=assets,staging=[]))
+        folder=Path("unused")
+        editor,_=native_av.job_request(run,ep,folder,job,0,[],preview=True)
+        refs=native_av.reference_entries(run,ep,folder,job,0)
+        prompt=native_av.submission_prompt(run,ep,job,editor,refs)
+        walk,_,detail=prompt.partition("[Shot 2]")
+        self.assertIn("Character references for this shot: <Picture 1>.",walk)
+        self.assertIn("A person walks across the shop.",walk)
+        self.assertNotIn("no full characters appear",walk)
+        self.assertIn("no full characters appear",detail)
+
+    def test_h3_segment_prompt_keeps_motion_in_short_trailing_shot_and_submits_verbatim(self):
+        from video_studio import h3_segment
+        from video_studio.model_text import ModelTextError
+
+        image=dict(kind="characters",name="Visitor",version="visitor-v1",status="approved")
+        asset=dict(image,candidate="visitor")
+        run=dict(country="US",locale="en",video_family="minimax-h3",
+                 board=dict(images={"visitor":image}),agent=dict(assets=[asset],staging=[]))
+        opening=dict(start=0,frames=78,asset_ids=["visitor"])
+        trailing=dict(start=78,frames=42,asset_ids=["visitor"],
+                      source_reading=dict(sections=[dict(start=78,change="The visitor crosses the entire room.")]))
+        job=dict(start=0,frames=96,duration=4,shots=[0,1],asset_ids=["visitor"])
+        episode=dict(id="ep",clips=[opening,trailing],jobs=[job])
+        rendered=("subject_definitions:\n<Subject 1> is the visitor shown in <Picture 1>.\n"
+                  "detailed_description:\n[Shot 1] The camera holds on the doorway.\n"
+                  "[Shot 2] At 00:03.250, <Subject 1> takes a step toward the doorway.\n"
+                  "overall_soundscape: N/A\nnon_diegetic_music: N/A")
+
+        def ask(_config,instructions,context,pictures,schema):
+            self.assertIn("short last shot",instructions)
+            self.assertIn("specific sides",instructions)
+            self.assertIn("Omit ambient sound, sound effects, and music throughout the prompt.",instructions)
+            self.assertIn("overall_soundscape: N/A",instructions)
+            self.assertIn("non_diegetic_music: N/A",instructions)
+            self.assertEqual(context["references"][0]["label"],"<Picture 1>")
+            self.assertEqual(pictures[0][0],"<Picture 1> approved reference")
+            self.assertEqual((context["shots"][-1]["first_frame"],context["shots"][-1]["last_frame"]),(78,95))
+            self.assertEqual(context["shots"][-1]["heading"],"[Shot 2] At 00:03.250,")
+            tail=[n for n in h3_segment.source_frames(context["shots"],None) if n>=78]
+            self.assertGreater(len(tail),6)
+            self.assertEqual(tail[-1],95)
+            self.assertNotIn("crosses the entire room",str(context))
+            with self.assertRaisesRegex(ModelTextError,"exact cut time"):
+                schema.parse_model_text(rendered.replace("03.250","03.500"),context)
+            with self.assertRaisesRegex(ModelTextError,"Unknown"):
+                schema.parse_model_text(rendered.replace("<Picture 1>","<Picture 7>"),context)
+            with self.assertRaisesRegex(ModelTextError,"Missing: <Subject 7>"):
+                schema.parse_model_text(rendered.replace("<Subject 1> takes","Subject 7 takes"),context)
+            model_output=rendered.replace("<Subject 1>","Subject 1").replace(
+                "overall_soundscape: N/A","overall_soundscape:\nFootsteps and room tone.").replace(
+                "non_diegetic_music: N/A","non_diegetic_music:\nNone")
+            return schema.parse_model_text(model_output,context)
+
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)/episode["id"]
+            folder.mkdir()
+            make_source(folder/"source.mp4",False,duration=5)
+            cv2.imwrite(str(folder.parent/"design-visitor-v1.jpg"),np.zeros((16,16,3),dtype=np.uint8))
+            native_av.analyze_h3_segment(run,episode,folder,job,0,[],None,ask)
+            text,refs=native_av.job_request(run,episode,folder,job,0,[])
+            entries=native_av.reference_entries(run,episode,folder,job,0)
+            self.assertEqual(len(refs),1)
+            self.assertEqual(job["h3_segment_draft"]["prompt"],rendered)
+            self.assertEqual(native_av.submission_prompt(run,episode,job,text,entries),job["prompt"])
+            self.assertEqual(text.partition("[Shot 1]")[2],rendered.partition("[Shot 1]")[2])
+            self.assertEqual(text.count("Remove real-world brand names and logos."),1)
+            self.assertIn("When a brand is essential to the story, use",text)
+            self.assertIn("Keep the camera and subjects on the indicated sides of physical boundaries.",text)
+            self.assertIn("Omit ambient sound, sound effects, and background music.",text)
+            image["version"]="visitor-v2"
+            with self.assertRaisesRegex(ServiceFailure,"请重新解析分镜"):
+                native_av.job_request(run,episode,folder,job,0,[])
+
+    def test_h3_segment_sampling_scales_uniform_and_edge_density(self):
+        from video_studio.h3_segment import source_frames
+
+        shots=[dict(first_frame=left,last_frame=right) for left,right in ((0,65),(66,187),(188,299))]
+        expected_middle={4:22,8:42,12:62}
+        expected_opening={4:[0,3,6,9,12,15],8:[0,1,3,4,6,7,9,10,12,13,15,16],12:list(range(18))}
+        self.assertEqual(source_frames(shots,None),source_frames(shots,4))
+        for fps,middle_count in expected_middle.items():
+            with self.subTest(fps=fps):
+                samples=source_frames(shots,fps)
+                self.assertEqual(sum(66<=frame<=187 for frame in samples),middle_count)
+                self.assertEqual([frame for frame in samples if frame<18],expected_opening[fps])
+                self.assertTrue({0,65,66,187,188,299}.issubset(samples))
+
+    def test_h3_subject_tags_leave_spoken_and_on_screen_text_verbatim(self):
+        from video_studio import h3_segment
+
+        prompt=('subject_definitions:\nSubject 1 is the visitor shown in <Picture 1>.\n'
+                'summary:\nSubject 1 reads the sign.\nretention_analysis:\nSubject 1 retains its appearance.\n'
+                'detailed_description:\n[Shot 1] Subject 1 reads a sign marked "Subject 2" '
+                'and says <d>[English] Subject 2.</d>\n'
+                'overall_soundscape:\nRoom tone and dialogue.\nnon_diegetic_music:\nNone')
+        context=dict(references=[dict(label="<Picture 1>")],
+                     dialogue=[dict(tag="<d>[English] Subject 2.</d>")])
+        tagged=h3_segment.H3SegmentPrompt.parse_model_text(prompt,context).text
+        self.assertEqual(tagged.count("<Subject 1>"),4)
+        self.assertIn('"Subject 2" and says <d>[English] Subject 2.</d>',tagged)
+        self.assertIn("overall_soundscape: N/A",tagged)
+        self.assertNotIn("Room tone and dialogue.",tagged)
+        self.assertTrue(tagged.endswith("non_diegetic_music: N/A"))
+        self.assertEqual(h3_segment.normalize_subject_labels(tagged),tagged)
+
+    def test_h3_dialogue_binding_uses_the_character_identity_and_contact_sheet_tile(self):
+        from video_studio import h3_segment
+        from video_studio.model_text import ModelTextError
+
+        run=dict(board=dict(images={
+            "visitor-look":dict(kind="characters",parent="visitor"),
+            "host-look":dict(kind="characters",parent="host"),
+        }))
+        refs=[dict(label="<Picture 1>",asset_ids=["visitor-look","host-look"],
+                   tiles={"visitor-look":1,"host-look":2})]
+        cues=[dict(speaker="Avery Chen",speaker_id="visitor"),dict(speaker="Jordan Rivera",speaker_id="host")]
+        dialogue=[dict(cue,tag="<d>[English] Hello.</d>") for cue in cues]
+        roles=native_av.h3_reference_roles(run,refs)
+        bound=native_av.h3_dialogue_bindings(run,cues,refs,dialogue,roles)
+        self.assertEqual([cue["speaker_references"] for cue in bound],
+                         [[dict(label="<Picture 1>",tile=1)],[dict(label="<Picture 1>",tile=2)]])
+        text=("subject_definitions:\n<Subject 1> is the visitor in <Picture 1>, tile 1.\n"
+              "<Subject 2> is the host in <Picture 1>, tile 2.\n"
+              "detailed_description:\n[Shot 1] <Subject 1> says <d>[English] Hello.</d> "
+              "At 00:01.000, <Subject 2> says <d>[English] Hello.</d>\n"
+              "overall_soundscape: N/A\nnon_diegetic_music: N/A")
+        context=dict(references=refs,dialogue=bound)
+        self.assertEqual(h3_segment.H3SegmentPrompt.parse_model_text(text,context).text,text)
+        wrong=text.replace("[Shot 1] <Subject 1> says","[Shot 1] <Subject 2> says")
+        with self.assertRaisesRegex(ModelTextError,"line 1 belongs to Avery Chen"):
+            h3_segment.H3SegmentPrompt.parse_model_text(wrong,context)
+        with self.assertRaisesRegex(ModelTextError,"line 1 belongs to Avery Chen"):
+            h3_segment.validate_dialogue_speakers(wrong,bound)
+        with self.assertRaisesRegex(ModelTextError,"line 1 belongs to Avery Chen"):
+            h3_segment.H3SegmentPrompt.parse_model_text(text.replace("<Subject 1> says","he says"),context)
+
+    def test_h3_long_shot_requires_interior_time_landmarks_in_its_own_window(self):
+        from video_studio import h3_segment
+        from video_studio.model_text import ModelTextError
+
+        context=dict(references=[],shots=[
+            dict(time="00:00.000",end="00:02.000",required_interior_times=0),
+            dict(time="00:02.000",end="00:10.000",required_interior_times=2),
+        ])
+        prompt=("detailed_description:\n[Shot 1] The camera holds on the window.\n"
+                "[Shot 2] At 00:02.000, the curtain starts to sway. By 00:04.200 it passes the window frame, "
+                "then drifts back until 00:08.500.\n"
+                "overall_soundscape: N/A\nnon_diegetic_music: N/A")
+        for music in ("non_diegetic_music: N/A","non_diegetic_music:","non_diegetic_music: None"):
+            with self.subTest(music=music):
+                model_output=prompt.replace("overall_soundscape: N/A","overall_soundscape: None").replace(
+                    "non_diegetic_music: N/A",music)
+                self.assertEqual(h3_segment.H3SegmentPrompt.parse_model_text(model_output,context).text,prompt)
+        with self.assertRaisesRegex(ModelTextError,"2 distinct interior"):
+            h3_segment.H3SegmentPrompt.parse_model_text(prompt.replace("00:08.500","00:04.200"),context)
+        with self.assertRaisesRegex(ModelTextError,"within 00:02.000"):
+            h3_segment.H3SegmentPrompt.parse_model_text(prompt.replace("00:08.500","00:10.500"),context)
+
+    def test_h3_subject_definitions_use_only_model_text_from_the_bound_time_range(self):
+        images={
+            "clerk":dict(kind="characters",name="Store clerk"),
+            "apron":dict(kind="characters",name="Apron",parent="clerk"),
+            "raincoat":dict(kind="characters",name="Raincoat",parent="clerk"),
+            "store":dict(kind="settings",name="Corner shop"),
+            "keys":dict(kind="props",name="Cabinet keys"),
+            "photo":dict(kind="props",name="Family photograph",version="approved",
+                         localized_design=dict(version="approved",continuity="A keepsake displayed by the register.")),
+        }
+        run=dict(video_family="minimax-h3",board=dict(images=images),
+                 character_names={"clerk":{"name":"Avery Chen"}})
+        ep=dict(clips=[
+            dict(start=0,frames=48,asset_ids=["apron","store","keys","photo"],source_reading=dict(
+                subject_definitions={
+                    "apron":"the shop attendant whose apron appears in {reference}",
+                    "store":"the shop interior whose layout comes from {reference}",
+                    "keys":"the checkout keys shown in {reference}",
+                    "photo":"The photograph is placed on the counter.",
+                })),
+            dict(start=48,frames=72,asset_ids=["raincoat","keys"],source_reading=dict(sections=[
+                dict(start=48,asset_ids=["raincoat"],subject_definitions={
+                    "raincoat":"the shop attendant whose raincoat appears in {reference}",
+                    "keys":"the cabinet keys shown in {reference}",
+                }),
+                dict(start=72,asset_ids=["keys"],subject_definitions={
+                    "keys":"the metal keys shown in {reference}",
+                }),
+                dict(start=96,asset_ids=["keys"],subject_definitions={
+                    "keys":"the back-door keys shown in {reference}",
+                }),
+            ])),
+        ])
+        job=dict(start=0,frames=96,duration=4,shots=[0,1],asset_ids=["apron","raincoat","store","keys","photo"])
+        refs=[
+            dict(label="<Picture 1>",asset_ids=["apron","store"],tiles={"apron":1,"store":2}),
+            dict(label="<Picture 2>",asset_ids=["raincoat"]),
+            dict(label="<Picture 3>",asset_ids=["keys"]),
+            dict(label="<Picture 4>",asset_ids=["photo"]),
+            dict(label="<Picture 5>",asset_ids=[],name="修订构图"),
+        ]
+        editor=(
+            "镜头 1（0–2 秒）：本镜使用<Picture 1>第2格、<Picture 4>。"
+            "<Picture 3> is visible beside the register. "
+            "<Picture 1>第1格 puts <Picture 3> down on the counter.\n"
+            "镜头 2（2–4 秒）：<Picture 2> waits by the entrance."
+        )
+        result=native_av.submission_prompt(run,ep,job,editor,refs)
+        definitions=result.partition("\nsummary:")[0]
+        self.assertEqual(definitions.splitlines(),[
+            "subject_definitions:",
+            "<Subject 1> is the shop attendant whose apron appears in tile 1 of <Picture 1>. "
+            "The same subject is the shop attendant whose raincoat appears in <Picture 2>.",
+            "<Subject 2> is the shop interior whose layout comes from tile 2 of <Picture 1>.",
+            "<Subject 3> is the checkout keys shown in <Picture 3>.",
+        ])
+        self.assertNotIn("source role",result)
+        self.assertNotIn("A keepsake displayed by the register.",result)
+        self.assertNotIn("Avery Chen",definitions)
+        self.assertEqual(native_av.h3_job_subject_definitions(run,ep,dict(job,start=48,frames=24),refs),
+                         {"raincoat":"the shop attendant whose raincoat appears in {reference}"})
+        first_shot=result.split("[Shot 1] ",1)[1].split("\n[Shot 2]",1)[0]
+        self.assertIn("<Picture 1>, tile 1 puts <Picture 3> down on the counter.",first_shot)
+        self.assertIn("[Shot 2] At 00:02.000, <Picture 2> waits by the entrance.",result)
 
     def test_segments_use_visible_cast_and_carry_forward_the_same_physical_photo(self):
         assets=[dict(candidate=key,name=name,kind=kind,status="approved",version=str(uuid4()))
@@ -851,6 +1450,61 @@ class ProductionTest(unittest.TestCase):
                 client.post(base+"/agent",json=dict(action="regenerate_episode",episode_ids=[eid],
                     revision=saved["board"]["revision"])).raise_for_status()
                 launch.assert_called_once()
+
+    def test_idle_segment_drafts_survive_adjacent_video_checkpoints(self):
+        pid,rid,eid,request_id=[str(uuid4()) for _ in range(4)]
+        jobs=[dict(start=i*96,frames=96,duration=4,shots=[i],asset_ids=[],prompt=f"镜头 {i+1}：靠墙站着。")
+              for i in range(2)]
+        jobs[0].update(task="video-task",generation_phase="running")
+        reading=dict(camera="近景",opening="靠墙站着",change="垂下手",closing="站定")
+        episode=dict(id=eid,position=1,stage="prepared",audio=False,frames=192,jobs=jobs,
+                     clips=[dict(start=i*96,frames=96,asset_ids=[],source_reading=dict(reading)) for i in range(2)])
+        run=dict(id=rid,project_id=pid,state="running",pipeline="native_av",country="US",locale="en-US",
+                 video_family="minimax-h3",storyboard_format=native_av.STORYBOARD_FORMAT,
+                 board=dict(revision=1,released=True,shared=True,images={}),
+                 segment_mode=True,segment_workers=[dict(episode=eid,start=0,id=request_id,status="running")],
+                 agent=dict(phase="production",assets=[],staging=[],events=[]),episodes=[episode])
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
+            with TestClient(create_app(),base_url="http://localhost") as client:
+                manager=Production(ProjectStore(Path(tmp)))
+                self.bind_test_video(manager,run)
+                with manager.store.connect() as conn:
+                    conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
+                    conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
+                base=f"/api/projects/{pid}/productions/{rid}/episodes/{eid}/jobs"
+                self.assertEqual(client.get(base+"/0/prompt").status_code,409)
+                client.get(base+"/96/prompt").raise_for_status()
+                response=client.post(base+"/96/prompt",json=dict(revision=1,prompt="镜头 2：手动修改。")).raise_for_status().json()
+                batch=video_work.Checkpoints(manager,run)
+                batch.commit(lambda _: jobs[0].update(generation_phase="running"))
+                self.assertIn("手动修改",jobs[1]["prompt"])
+                self.assertEqual(jobs[0]["task"],"video-task")
+                self.assertEqual(run["board"]["revision"],response["board"]["revision"])
+
+                direct_prompt=("detailed_description:\n[Shot 1] The person slowly raises a hand.\n"
+                               "overall_soundscape: N/A\nnon_diegetic_music: N/A")
+                effective=native_av.direct_h3_submission(run,direct_prompt,[])
+
+                def parse(draft,parsed_episode,_folder,job,index,cues,_config,_ask,**_options):
+                    self.assertEqual((parsed_episode["id"],index),(eid,1))
+                    inputs,_=native_av.h3_segment_inputs(draft,parsed_episode,job,cues,[])
+                    job.update(prompt=effective,prompt_format=native_av.VIDEO_PROMPT_FORMAT,
+                               h3_preview_format=native_av.H3_PREVIEW_FORMAT,
+                               h3_segment_draft=dict(prompt=direct_prompt,inputs=inputs))
+                    # The other video finishes while the provider is analyzing this segment.
+                    batch.commit(lambda _: run["board"].update(revision=run["board"]["revision"]+1))
+
+                with patch.object(Production,"model_config"),patch.object(native_av,"analyze_h3_segment",side_effect=parse):
+                    response=client.post(base+"/96/reparse-storyboard",
+                                         json=dict(revision=run["board"]["revision"])).raise_for_status().json()
+                batch.commit(lambda _: None)
+                self.assertTrue(response["episodes"][0]["jobs"][1]["can_edit_references"])
+                self.assertFalse(response["episodes"][0]["jobs"][0]["can_edit_references"])
+                self.assertEqual(jobs[1]["prompt"],effective)
+                self.assertEqual(jobs[1]["h3_segment_draft"]["prompt"],direct_prompt)
+                self.assertEqual(client.get(base+"/96/prompt").raise_for_status().json()["prompt"],effective)
+                self.assertNotIn(native_av.prompt_slot(run["video_family"],jobs[1]),episode["prompt_edits"])
+                self.assertEqual(jobs[0]["task"],"video-task")
 
     def test_estimates_refresh_for_existing_episodes_without_writing_drafts(self):
         from video_studio import speech_fit
@@ -1569,6 +2223,53 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual((item["status"],item["version"],run["board"]["revision"]),("ready","saved",4))
         self.assertNotIn("design_rejections",item)
 
+    def test_resume_pending_images_uses_active_preset_and_preserves_approved_images(self):
+        from video_studio.image_work import ImageWork
+        from video_studio.productions import Resume
+
+        base="https://images.example/api/v3"
+        old_profiles=(
+            dict(image_provider="gpt-image",gpt_image_model="old-model",openai_base=base+"/chat/completions"),
+            dict(image_provider="gpt-image",gpt_image_model="old-model",openai_base=base),
+            dict(image_provider="seedream",seedream_model="old-model",ark_base="https://ark.example/api/v3"),
+        )
+        with TemporaryDirectory() as tmp:
+            store=ProjectStore(Path(tmp))
+            manager=Production(store)
+            preset=manager.save_media_preset(PresetSave(kind="image",name="New image preset",connection=dict(
+                model="new-model",base_url=base,api_key="new-key",image_provider="gpt-image")))
+            manager.activate_media_preset(preset["id"])
+            approved=dict(id="approved",kind="settings",status="approved",version="saved-version")
+
+            def render_pending(work,items):
+                self.assertEqual([item["id"] for item in items],["pending"])
+                self.assertEqual(work.services.profile.openai_base,base)
+                self.assertEqual(work.services.profile.image_model(),"new-model")
+                self.assertEqual(work.services.keys["openai"],"new-key")
+                items[0]["status"]="ready"
+
+            for old_profile in old_profiles:
+                with self.subTest(old_profile=old_profile):
+                    pid,rid=str(uuid4()),str(uuid4())
+                    run=dict(id=rid,project_id=pid,state="failed",pipeline="native_av",video_family="seedance-2.0",
+                             episodes=[],agent=dict(phase="plan",assets=[]),image_profile=old_profile,
+                             board=dict(released=False,revision=1,images={"approved":approved.copy(),
+                                 "pending":dict(id="pending",kind="props",status="pending",version="pending-version")}))
+                    with store.connect() as conn:
+                        conn.execute("INSERT INTO projects (id,title) VALUES (?,?)",(pid,"Retry images"))
+                        conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"retry","failed",json.dumps(run)))
+                    with patch.object(manager,"launch"):
+                        manager.resume(pid,rid,Resume())
+                    with store.connect() as conn:
+                        resumed=manager.read(conn,rid,pid)
+                    with patch.object(ImageWork,"render_pending",autospec=True,side_effect=render_pending):
+                        manager.execute(resumed,manager.root/rid)
+                    self.assertEqual(resumed["state"],"design",resumed.get("note"))
+                    self.assertEqual(resumed["image_profile"],dict(
+                        image_provider="gpt-image",gpt_image_model="new-model",openai_base=base))
+                    self.assertEqual(resumed["board"]["images"]["approved"],approved)
+                    self.assertEqual(resumed["board"]["images"]["pending"]["status"],"ready")
+
     def test_localized_scene_and_prop_have_separate_reference_requirements(self):
         with TemporaryDirectory() as tmp:
             folder=Path(tmp)
@@ -1787,12 +2488,67 @@ class ProductionTest(unittest.TestCase):
                 with self.assertRaises(ImageRejected) as caught:
                     service.image(source,None,"prompt",(1024,1536),Path(tmp)/"result")
         failure=caught.exception.diagnostic
+        self.assertEqual(str(caught.exception),"test-image 生图请求被拒绝（HTTP 400）")
+        self.assertEqual(str(ImageRejected(dict(failure,model=""))),"生图请求被拒绝（HTTP 400）")
         self.assertEqual((failure["http_status"],failure["code"],failure["param"],failure["request_id"]),
                          (400,"invalid_parameter","size","req-image-test"))
         self.assertTrue(failure["detail"].startswith("Unsupported output size."))
         self.assertNotIn("test-credential",json.dumps(failure))
         self.assertEqual(post.call_args.args[0],"https://api.openai.com/v1/images/edits")
         self.assertEqual((failure["size"],failure["images"]),("1024x1536",1))
+
+    def test_compatible_image_edit_404_retries_generations_with_original_references(self):
+        base="https://images.example/api/v3"
+        profile=MediaProfile(image_provider="gpt-image",gpt_image_model="custom-image-model",openai_base=base)
+        service=MediaServices(profile,{"openai":"test-key"})
+        responses=[httpx.Response(404),httpx.Response(200,json={"data":[{"b64_json":"b3V0cHV0"}]})]
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            source,approved,dest=(folder/name for name in ("source.png","approved.jpg","result.png"))
+            source.write_bytes(b"\x89PNG reference")
+            approved.write_bytes(b"approved reference")
+            with patch("video_studio.render_services.httpx.post",side_effect=responses) as post:
+                service.image(source,approved,"Use @Shot and @Assets",(1536,1024),dest)
+            self.assertEqual(dest.read_bytes(),b"output")
+            edit,fallback=post.call_args_list
+            self.assertEqual(edit.args[0],base+"/images/edits")
+            self.assertEqual(fallback.args[0],base+"/images/generations")
+            self.assertEqual(fallback.kwargs["headers"],edit.kwargs["headers"])
+            self.assertNotIn("files",fallback.kwargs)
+            payload=fallback.kwargs["json"]
+            self.assertEqual(payload["model"],"custom-image-model")
+            self.assertEqual(payload["prompt"],"Use reference image 1 and reference image 2")
+            self.assertEqual(payload["size"],"1536x1024")
+            for uri,path,mime in zip(payload["image"],(source,approved),("image/png","image/jpeg"),strict=True):
+                prefix,encoded=uri.split(",",1)
+                self.assertEqual(prefix,f"data:{mime};base64")
+                self.assertEqual(base64.b64decode(encoded),path.read_bytes())
+
+    def test_compatible_image_route_fallback_stops_after_one_edit_404(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            reference=folder/"reference.jpg"
+            reference.write_bytes(b"reference")
+            cases=[
+                ("gpt-image",reference,[404,404],["edits","generations"]),
+                ("gpt-image",reference,[403],["edits"]),
+                ("gpt-image",None,[404],["generations"]),
+                ("seedream",reference,[404],["generations"]),
+            ]
+            for provider,source,statuses,paths in cases:
+                with self.subTest(provider=provider,source=source,statuses=statuses):
+                    profile=MediaProfile(image_provider=provider,gpt_image_model="custom-image-model",seedream_model="native-model")
+                    service=MediaServices(profile,{"openai":"test-key","ark":"test-key"})
+                    responses=[httpx.Response(status,headers={"x-request-id":f"attempt-{n}"})
+                               for n,status in enumerate(statuses,1)]
+                    with patch("video_studio.render_services.httpx.post",side_effect=responses) as post:
+                        with self.assertRaises(ImageRejected) as caught:
+                            service.image(source,None,"Test image",(1024,1024),folder/"unused.png")
+                    self.assertEqual([entry.args[0].rsplit("/",1)[-1] for entry in post.call_args_list],paths)
+                    failure=caught.exception.diagnostic
+                    self.assertEqual(failure["http_status"],statuses[-1])
+                    self.assertEqual(failure["endpoint"],"/images/"+paths[-1])
+                    self.assertEqual(failure["request_id"],f"attempt-{len(statuses)}")
 
     def test_video_submission_rejection_preserves_safe_gateway_details(self):
         service=MediaServices(MediaProfile(video_family="seedance-2.0-mini",seedance_mini_model="relay-mini"),
@@ -1875,6 +2631,34 @@ class ProductionTest(unittest.TestCase):
             root=Path(tmp);clip=root/"silent.mp4";make_source(clip,False,4)
             with self.assertRaises(ValueError):
                 native_av.conform_av(clip,root/"out.mp4",dict(width=360,height=640),48,4)
+
+    def test_video_only_takes_preserve_audio_absence_and_dialogue_offsets_in_delivery(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            episode=dict(width=360,height=640)
+            sources=[root/"silent.mp4",root/"spoken.mp4"]
+            make_source(sources[0],False,1)
+            make_source(sources[1],True,1)
+            silent,spoken=[root/f"take-{i}.mp4" for i in range(2)]
+            native_av.conform_av(sources[0],silent,episode,24,1,keep_duration=True,audio_mode="none")
+            native_av.conform_av(sources[1],spoken,episode,24,1,keep_duration=True)
+            with self.assertRaisesRegex(ValueError,"unexpected generated audio"):
+                native_av.conform_av(sources[1],root/"unexpected.mp4",episode,24,1,audio_mode="none")
+
+            silent_delivery=root/"silent-delivery.mp4"
+            native_av.assemble_takes([(silent,24),(silent,24)],episode,silent_delivery)
+            video,=render_media.probe(silent_delivery,"-show_streams")["streams"]
+            self.assertEqual((video["codec_type"],video["nb_frames"]),("video","48"))
+
+            mixed=root/"mixed.mp4"
+            native_av.assemble_takes([(silent,24),(spoken,24),(silent,24),(spoken,24),(silent,24)],episode,mixed)
+            video,audio=render_media.probe(mixed,"-show_streams")["streams"]
+            self.assertEqual((video["nb_frames"],audio["codec_type"]),("120","audio"))
+            packets=render_media.probe(mixed,"-select_streams","a:0","-show_packets","-show_entries","packet=pts_time")["packets"]
+            times=[float(packet["pts_time"]) for packet in packets]
+            self.assertTrue(any(.95<time<1.1 for time in times))
+            self.assertTrue(any(2.95<time<3.1 for time in times))
+            self.assertFalse(any(time<.9 or 2.1<time<2.9 or time>4.1 for time in times))
 
     def test_keep_generated_duration_preserves_the_final_seconds_of_audio_and_video(self):
         with TemporaryDirectory() as tmp:
@@ -2272,6 +3056,69 @@ class ProductionTest(unittest.TestCase):
                     self.assertTrue(segment_versions.file_for(root/second,old["id"]).is_file())
                 self.assertEqual(submitted.call_count,2)
 
+    def test_abandoning_a_cancelled_h3_batch_releases_the_project_and_preserves_takes(self):
+        pid,rid,eid,task,version,request_id=[str(uuid4()) for _ in range(6)]
+        job=dict(start=0,frames=96,duration=4,shots=[0],asset_ids=[],task=task,done=True)
+        slot=native_av.prompt_slot("minimax-h3",job)
+        ep=dict(id=eid,position=1,stage="prepared",audio=False,clips=[dict(start=0,frames=96)],jobs=[job],
+                segment_versions={slot:dict(items=[dict(id=version,number=1)],selected=version,last_number=1)})
+        run=dict(id=rid,project_id=pid,title="短剧",state="cancelled",pipeline="native_av",
+                 country="US",locale="en-US",video_family="minimax-h3",board=dict(revision=4,images={},released=True),
+                 segment_mode=True,segment_return_state="storyboard_review",episodes=[ep])
+        calls=[]
+
+        def respond(request):
+            calls.append((request.url.path,json.loads(request.content)))
+            return httpx.Response(200)
+
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
+            with TestClient(create_app(),base_url="http://localhost") as client:
+                manager=Production(ProjectStore(Path(tmp)))
+                preset=manager.save_media_preset(PresetSave(kind="video",name="自部署 H3",family="minimax-h3",
+                    connection=dict(model="MiniMax-H3",base_url="http://127.0.0.1:8188",api_key="tunnel",video_protocol="h3-comfyui")))
+                run["video_configuration"]=dict(id=preset["id"])
+                run["segment_workers"]=[dict(id=request_id,episode=eid,start=0,status="cancelled",started=True)]
+                with manager.store.connect() as conn:
+                    conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
+                    conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
+                base=f"/api/projects/{pid}/productions/{rid}"
+                self.assertEqual(client.post(base+"/resume",json={}).status_code,409)
+                provider_client=httpx.Client(transport=httpx.MockTransport(respond))
+                with patch("video_studio.render_services.httpx.Client",return_value=provider_client):
+                    result=client.post(base+"/cancel",json={}).raise_for_status().json()
+                self.assertEqual(calls,[("/queue",{"delete":[task]}),("/interrupt",{"prompt_id":task})])
+                self.assertEqual(result["state"],"storyboard_review")
+                self.assertFalse(result["segment_mode"])
+                self.assertEqual(result["episodes"][0]["jobs"][0]["versions"]["selected"],version)
+                with manager.store.connect() as conn:
+                    saved=manager.read(conn,rid,pid)
+                self.assertNotIn("task",saved["episodes"][0]["jobs"][0])
+
+    def test_manual_worker_abandons_queued_video_requests_on_explicit_stop(self):
+        pid,rid,eid,active,queued=[str(uuid4()) for _ in range(5)]
+        job=dict(start=0,frames=96,duration=4,shots=[0],asset_ids=[],task="submitted",generation_phase="running")
+        run=dict(id=rid,project_id=pid,state="running",pipeline="native_av",video_family="minimax-h3",
+                 board=dict(revision=8),segment_mode=True,segment_return_state="storyboard_review",
+                 segment_workers=[dict(id=active,episode=eid,start=0,status="running",started=True)],
+                 segment_queue=[dict(id=queued,episode=eid,start=96)],episodes=[dict(id=eid,jobs=[job])])
+        with TemporaryDirectory() as tmp:
+            manager=Production(ProjectStore(Path(tmp)))
+            with manager.store.connect() as conn:
+                conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
+                conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
+                conn.execute("INSERT INTO production_stop_requests VALUES (?)",(rid,))
+            with patch.object(video_work,"cancel_manual_provider_tasks",return_value=False) as cancel:
+                video_work.render_requests(manager,run,manager.root/rid)
+            cancel.assert_called_once_with(manager,run)
+            with manager.store.connect() as conn:
+                state,document=conn.execute("SELECT state,document FROM productions WHERE id=?",(rid,)).fetchone()
+                self.assertIsNone(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(rid,)).fetchone())
+        saved=json.loads(document)
+        self.assertEqual(state,"storyboard_review")
+        self.assertFalse(video_work.manual(saved))
+        self.assertEqual(saved["segment_queue"],[])
+        self.assertNotIn("task",saved["episodes"][0]["jobs"][0])
+
     def test_can_delete_archived_video_versions_in_a_cancelled_production(self):
         from video_studio import segment_versions
 
@@ -2465,14 +3312,44 @@ class ProductionTest(unittest.TestCase):
             ep=render_media.prepare(raw,work)
             self.assertEqual(ep["clips"],[dict(start=0,frames=24),dict(start=24,frames=24)])
 
-    def test_unknown_submit_retains_receipt_until_reconciliation(self):
+    def test_submit_timeout_releases_the_submission_checkpoint(self):
         from types import SimpleNamespace
-        manager=SimpleNamespace(save=lambda r:None)
+        checkpoints=[]
         job={}
+        manager=SimpleNamespace(save=lambda _:checkpoints.append(job.copy()))
         def fail():raise httpx.ReadTimeout("lost receipt")
-        with self.assertRaisesRegex(UnknownSubmission,"等待视频接口响应超时"):
+        with self.assertRaisesRegex(SubmissionFailure,"视频生成请求超时"):
             Production.submit_once(manager,{},job,"task",fail)
-        self.assertEqual(job,{"submitting":"task"})
+        self.assertEqual(checkpoints,[{"submitting":"task"},{}])
+
+    def test_legacy_video_timeout_unblocks_manual_generation(self):
+        job=dict(start=0,submitting="task")
+        run=dict(state="uncertain",episodes=[dict(id="episode",jobs=[job])],
+                 segment_mode=True,segment_return_state="storyboard_review",
+                 segment_workers=[dict(episode="episode",start=0,status="uncertain")])
+        Production.recover_uncertain(run)
+        self.assertEqual(run["state"],"storyboard_review")
+        self.assertFalse(video_work.manual(run))
+        self.assertNotIn("submitting",job)
+        self.assertIn("重新生成",job["segment_error"])
+
+    def test_bulk_video_timeout_does_not_stop_the_next_segment(self):
+        from types import SimpleNamespace
+
+        run=dict(state="running",episodes=[dict(stage="prepared",jobs=[{},{}])])
+        attempts=[]
+        def render(take,_directory,_services):
+            attempts.append(take.index)
+            if take.index==0:
+                raise SubmissionFailure("视频生成请求超时")
+            take.original["jobs"][take.index]["done"]=True
+        services=SimpleNamespace(profile=SimpleNamespace(uses_seedance_asset_library=lambda:False))
+        with patch.object(video_work.VideoTake,"render",autospec=True,side_effect=render):
+            with self.assertRaisesRegex(SubmissionFailure,"视频生成请求超时"):
+                video_work.render_scope(SimpleNamespace(root=Path("."),video_concurrency=lambda:1),
+                                        run,None,run["episodes"],services)
+        self.assertEqual(attempts,[0,1])
+        self.assertTrue(run["episodes"][0]["jobs"][1]["done"])
 
     def test_release_requires_approved_design(self):
         run={"state":"design","episodes":[],"board":{"shared":True,"revision":2,"images":{

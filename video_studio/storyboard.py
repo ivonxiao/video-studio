@@ -482,9 +482,9 @@ def generate(manager, run, folder, services, item):
     check_run_active()
     ep, clip = locate(run, item["episode"], item["index"])
     raw=folder/("image-result-"+item["version"]+".bin")
-    if item.get("submitting") and not raw.exists():
-        from .productions import UnknownSubmission
-        raise UnknownSubmission("上次图片请求结果未知，请核对供应商记录再决定是否重新生成。")
+    if item.pop("submitting",None) and not raw.exists():
+        from .render_services import SubmissionFailure
+        raise SubmissionFailure("上次图片生成请求未完成。可以重新生成。")
     if item.get("identity_reference") and raw.exists():
         raise ServiceFailure("这张旧任务使用了上一版脸部参考，请重新提交选角。")
     item.pop("identity_reference",None)
@@ -661,7 +661,7 @@ def generate(manager, run, folder, services, item):
             raise
     if not raw.is_file() or raw.stat().st_size==0:
         raise ServiceFailure("图片服务未返回可用文件")
-    for key in ("submitting","reference_changed","design_rejections","design_feedback"):
+    for key in ("submitting","reference_changed","design_rejections","design_feedback","redraw_error"):
         item.pop(key,None)
     item["status"]="ready"
     if item["kind"]=="shot":

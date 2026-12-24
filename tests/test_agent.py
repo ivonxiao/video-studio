@@ -155,7 +155,7 @@ class AgentTest(TestCase):
                     if len(requests[redo])==3:
                         (redraw_ready if redo else initial_ready).set()
                 self.assertTrue((release_redraw if redo else release_initial).wait(8))
-                if redo and "独立道具 3" in prompt and dest.name not in timed_out:
+                if redo and "独立道具 3" in prompt and not timed_out:
                     timed_out.add(dest.name)
                     raise httpx.ReadTimeout("missing image response")
                 dest.write_bytes(b"rendered image")
@@ -199,18 +199,22 @@ class AgentTest(TestCase):
                         sleep(.05)
                     return current()
 
-                uncertain=settled()
-                self.assertEqual(uncertain["state"],"uncertain",uncertain.get("note"))
-                self.assertEqual(uncertain["generating_asset_ids"],[ids[3]])
-                self.assertEqual(uncertain["board"]["images"][ids[3]]["version"],items[3]["version"])
+                interrupted=settled()
+                self.assertEqual(interrupted["state"],"design",interrupted.get("note"))
+                self.assertEqual(interrupted["active_redraw_ids"],[])
+                self.assertEqual(interrupted["board"]["images"][ids[3]]["version"],items[3]["version"])
+                self.assertEqual(interrupted["board"]["images"][ids[3]]["redraw_status"]["state"],"failed")
+                self.assertIn("超时",interrupted["board"]["images"][ids[3]]["redraw_error"])
+                for key in (ids[0],ids[1]):
+                    self.assertEqual(interrupted["board"]["images"][key]["redraw_status"]["state"],"completed")
                 self.assertEqual([len(reqs) for reqs in requests.values()],[3,3])
-                client.post(base+"/resume",json=dict(resubmit=True)).raise_for_status()
+                redraw(3).raise_for_status()
                 final=settled()
                 self.assertEqual(final["state"],"design",final.get("note"))
                 self.assertEqual(final["queued_redraw_ids"],[])
                 self.assertEqual(final["active_redraw_ids"],[])
                 self.assertEqual([len(reqs) for reqs in requests.values()],[3,4])
-                self.assertEqual(requests[True].count(next(iter(timed_out))),2)
+                self.assertEqual(len(timed_out),1)
                 for key in (ids[0],ids[1],ids[3]):
                     self.assertEqual(final["board"]["images"][key]["redraw_status"]["state"],"completed")
 

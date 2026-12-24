@@ -93,6 +93,7 @@ function PricingDialog({request,onClose,onSaved}) {
 
 function CallDetail({row}) {
   const price=row.pricing;
+  const totalOnly=row.kind==='text'&&row.total_tokens>0&&row.input_tokens==null&&row.output_tokens==null;
   const rateLabel=row.price_source==='backfill'?'补算所用单价':'调用时单价';
   return <div className="cost-call-detail">
     {row.endpoint&&<p>{row.endpoint}</p>}
@@ -103,11 +104,15 @@ function CallDetail({row}) {
       {row.duration_source==='request'&&' · 费用按提交时长估算'}</p>}
     {row.duration_source==='audio'&&<p>时长来自本地测量的送审音频</p>}
     {row.duration_source==='output'&&<p>时长来自下载的视频成片</p>}
+    {row.total_tokens!=null&&<p>总用量 {amount(row.total_tokens)} tokens</p>}
+    {totalOnly&&row.cost==null&&<p>缺少输入与输出的用量拆分，费用待确认。</p>}
     {row.input_tokens!=null&&<p>输入 {amount(row.input_tokens)} tokens
       {row.input_image_tokens!=null&&' · 图像输入 '+amount(row.input_image_tokens)+' tokens'}
       {row.input_text_tokens!=null&&' · 文本输入 '+amount(row.input_text_tokens)+' tokens'}</p>}
-    {row.output_tokens!=null&&<p>输出 {amount(row.output_tokens)} tokens
-      {row.reasoning_tokens!=null&&' · 推理 '+amount(row.reasoning_tokens)+' tokens'}</p>}
+    {(row.output_tokens!=null||row.reasoning_tokens!=null)&&<p>{[
+      row.output_tokens!=null&&'输出 '+amount(row.output_tokens)+' tokens',
+      row.reasoning_tokens!=null&&'推理 '+amount(row.reasoning_tokens)+' tokens',
+    ].filter(Boolean).join(' · ')}</p>}
     {row.cached_tokens!=null&&<p>缓存命中输入 {amount(row.cached_tokens)} tokens
       {row.input_tokens>=row.cached_tokens&&row.input_tokens!=null&&' · 未命中输入 '+amount(row.input_tokens-row.cached_tokens)+' tokens'}</p>}
     {price&&<p>{rateLabel} {price.currency} · {callPriceFields(price,row.variant).map(([label,rate])=>label+' '+amount(rate)).join(' · ')}</p>}

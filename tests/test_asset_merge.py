@@ -116,7 +116,7 @@ class MergeTests(TestCase):
                         evidence_box=[.2,.1,.6,.7],design="蓝色制服",evidence="新出场角色",
                         kind="characters",uncertain=False)
             return schema.model_validate(dict(story_background={"period":{"value":"当代","evidence":"电子屏显示在线案卷"}},assets=[known,missed],beats=[
-                dict(seconds=.3,end_seconds=2.1,visible=[dict(key=look)]),
+                dict(seconds=.3,end_seconds=2.1,visible_character_count=1,visible=[dict(key=look)]),
             ]),context=ctx)
 
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
@@ -284,7 +284,9 @@ class MergeTests(TestCase):
                         raise RuntimeError("episode stopped")
                 item=dict(kind="props",identity="new:item",name=f"道具{n}",look="",look_name="",design=f"道具{n}",
                           box=[0,0,1,1],evidence="特写",uncertain=False)
-                return schema(story_background={"environment":{"value":"城镇","evidence":f"第{n}集镇中心街牌"}},assets=[item],beats=[dict(seconds=.5,staging="展示道具",visible=[dict(key="new:item",box=[0,0,1,1])],doubt="")])
+                return schema(story_background={"environment":{"value":"城镇","evidence":f"第{n}集镇中心街牌"}},assets=[item],
+                    beats=[dict(seconds=.5,staging="展示道具",visible_character_count=0,
+                        visible=[dict(key="new:item",box=[0,0,1,1])],doubt="")])
             return schema(frames=[dict(frame=f["frame"],staging="展示道具",observations=[],unresolved="") for f in context["frames"]])
 
         with TemporaryDirectory() as tmp,patch.object(visual_inventory,"prepare_frames"),patch.object(visual_inventory,"catalog_refs",side_effect=lambda *_:[]):
@@ -351,7 +353,7 @@ class MergeTests(TestCase):
                 dict(kind="characters",identity="new:role",name=name,look="new:look",look_name=look,
                      design=look,evidence=proof,evidence_seconds=1,uncertain=True,
                      story_identity=dict(name="苏宁",evidence=proof))],
-                beats=[dict(seconds=1,visible=[dict(key="new:look",uncertain=beat_uncertain)])]))
+                beats=[dict(seconds=1,visible_character_count=1,visible=[dict(key="new:look",uncertain=beat_uncertain)])]))
 
         ask=Mock(side_effect=AssertionError("story-confirmed identities should be merged locally"))
         manager=SimpleNamespace(save=lambda r:json.dumps(r))
@@ -756,7 +758,7 @@ class MergeTests(TestCase):
 
         def ask(_config,_prompt,ctx,pics,schema):
             if schema is episode_scan.EpisodeScan:
-                return schema(assets=[prop("new:item")],beats=[dict(seconds=.25,staging="展示信封",
+                return schema(assets=[prop("new:item")],beats=[dict(seconds=.25,staging="展示信封",visible_character_count=0,
                     visible=[dict(key="new:item",box=[0,0,1,1])],doubt="")])
             if schema is asset_merge.MergeDecision:
                 self.assertEqual(len(pics),2)

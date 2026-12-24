@@ -1,6 +1,7 @@
 """Translate source and editor descriptions into the current visual references."""
 import re
 from collections import defaultdict
+from html import escape, unescape
 
 from .casting_context import (character_reference_names, prop_reference_names, setting_reference_names,
                               without_bound_asset_details, without_clothing_colors, without_reference_colors,
@@ -13,8 +14,19 @@ EDITOR_SHOT = re.compile(r"^\s*镜头\s*(\d+)\s*(?:[（(][^）)\n]*[）)]\s*)?[�
 ANNOTATED_REFERENCE = re.compile(rf"({REFERENCE})「([^」\n]+)」")
 DOUBLE_REFERENCE = re.compile(rf"({REFERENCE})(?!\d|第\d+格)(?:[ \t]*\1(?!\d|第\d+格))+")
 CATEGORIES = {"characters":"人物", "settings":"场景", "props":"道具"}
+CONTINUOUS_CAMERA = "同一镜头继续。"
+H3_SUMMARY_PREFIX = "段落概要："
+H3_BRAND_RULE = "Remove real-world brand names and logos. Use the assigned fictional brand only when the story requires one."
+H3_AUDIO_RULE = "Use the scripted dialogue only. Omit ambient sound, sound effects, and background music."
+H3_NO_SOUNDSCAPE = "overall_soundscape: N/A"
+H3_NO_MUSIC = "non_diegetic_music: N/A"
+_H3_AUDIO_SECTION = re.compile(r"(?ms)^overall_soundscape:.*?(?=^non_diegetic_music:|\Z)")
+_H3_MUSIC_SECTION = re.compile(r"(?ms)^non_diegetic_music:.*?(?=^[a-z_]+:|\Z)")
+_H3_OLD_AUDIO_RULE = "Use only scene ambience, sounds synchronized with visible actions, and any scripted dialogue. Use no background music."
 
-_QUOTED_TEXT = r'“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"'
+_DIALOGUE_TAG = r"<d>\[[^\]\r\n]+\] [^\r\n]*?</d>"
+_DIALOGUE = re.compile(_DIALOGUE_TAG)
+_QUOTED_TEXT = _DIALOGUE_TAG + r'|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"'
 _QUOTED = re.compile(rf"({_QUOTED_TEXT})")
 _VISUAL_SEPARATOR = re.compile(rf'{_QUOTED_TEXT}|(?P<separator>[ \t]*→[ \t]*|[，,。；;！？!?])')
 _DUPLICATE_SEPARATOR = re.compile(
@@ -28,8 +40,7 @@ _PRESENTATION = re.compile(r"画面|屏幕|出现|显示|浮现|弹出|竖排|�
 _PHYSICAL_WRITING = re.compile(r"招牌|门牌|路牌|信封|信件|证件|纸条|照片|包装|(?:手机|电脑|电视)屏幕|"
                                r"\b(?:sign|letter|envelope|phone screen|label|photograph)\b",re.I)
 _NO_OVERLAY = re.compile(r"禁止|不要|不得|去除|移除|无(?:任何)?字幕|\b(?:no|without)\s+subtitles?\b",re.I)
-_SPOKEN = re.compile(r"(?:说|说道|喊|喊道|念|念道|朗读|台词|对白|旁白|切镜处保持对白连续|\b(?:says?|reads?|whispers?))\s*[：:]?\s*$",re.I)
-_INSCRIPTION = re.compile(r"(?:写着|写有|刻着|刻有|印着|印有|显示(?:文字|字样)?|标有|印有字样)\s*[：:]?\s*$")
+_SPOKEN = re.compile(r"(?:说|说道|喊|喊道|念|念道|朗读|台词|对白|旁白|切镜处保持对白连续|\b(?:says?|reads?|whispers?))\s*[,：:]?\s*$",re.I)
 _INFERRED_SPEECH = re.compile(
     r"(?:[，,、]\s*|(?<=。)|^)\s*(?:(?:口中|嘴里)(?:低声|轻声|反复)?(?:念叨|自语|嘀咕|嘟囔|说着)|"
     r"(?:低声|轻声)自语)(?:着)?[^，,、。；;！!？?→\n]*")
@@ -44,13 +55,51 @@ _LEGACY_PROP_RULES = (
 )
 
 
-def spoken_quotes(prompt):
-    """Locate explicitly spoken quotes, excluding inscriptions and visual descriptions."""
+def spoken_quotes(prompt, *, h3=False, texts=()):
+    if h3:
+        if tagged:=list(_DIALOGUE.finditer(prompt)):
+            return tagged
+        # Old drafts have no markup. Recover a binding only for an exact,
+        # unambiguous match to the existing dialogue track in cue order.
+        matches=[match for match in _QUOTED.finditer(prompt) if match[0][1:-1] in texts]
+        return matches if [dialogue_text(match) for match in matches]==list(texts) else []
     return [match for match in _QUOTED.finditer(prompt)
             if _SPOKEN.search(prompt[prompt.rfind("\n",0,match.start())+1:match.start()])]
 
 
+def dialogue_text(match):
+    token=match[0]
+    return unescape(token.partition("] ")[2][:-4]) if _DIALOGUE.fullmatch(token) else token[1:-1]
+
+
+def _escape_dialogue(text):
+    return escape(text,quote=False).replace("\r","&#13;").replace("\n","&#10;")
+
+
+def h3_dialogue_tag(text,locale):
+    language={
+        "en":"English", "zh":"Chinese", "ja":"Japanese", "ko":"Korean",
+        "es":"Spanish", "pt":"Portuguese", "fr":"French", "de":"German",
+        "it":"Italian", "th":"Thai", "vi":"Vietnamese", "id":"Indonesian",
+    }.get(locale.lower().split("-")[0],locale)
+    return f"<d>[{language}] {_escape_dialogue(text)}</d>"
+
+
+def tag_h3_dialogue(prompt,locale,texts):
+    for quote in reversed(spoken_quotes(prompt,h3=True,texts=texts)):
+        if not _DIALOGUE.fullmatch(quote[0]):
+            prompt=prompt[:quote.start()]+h3_dialogue_tag(dialogue_text(quote),locale)+prompt[quote.end():]
+    return prompt
+
+
+def inline_visual_references(text):
+    return {reference for part in _QUOTED.split(text)[::2] for reference in re.findall(REFERENCE,part)}
+
+
 def replace_spoken_quote(prompt,match,text):
+    if _DIALOGUE.fullmatch(match[0]):
+        prefix=match[0].partition("] ")[0]+"] "
+        return prompt[:match.start()]+prefix+_escape_dialogue(text)+"</d>"+prompt[match.end():]
     # Prefer quote marks absent from the new line so the transcript stays parseable.
     for left,right in ((match[0][0],match[0][-1]),("“","”"),("「","」"),("『","』"),('"','"')):
         if right not in text:
@@ -130,7 +179,7 @@ def clean_submission(text,spoken=()):
     output=[]
     previous=None
     for line in text.split("\n"):
-        if line.strip() in spoken or any(cue and (at:=line.find(cue))>=0 and _SPOKEN.search(line[:at])
+        if _DIALOGUE.search(line) or line.strip() in spoken or any(cue and (at:=line.find(cue))>=0 and _SPOKEN.search(line[:at])
                                         for cue in spoken):
             output.append(line)
             previous=None
@@ -309,11 +358,8 @@ def rewrite(text,aliases,spoken=(),*,cast=(),props=(),settings=(),bound_scene=Fa
               rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])" if name.isascii() else re.escape(name) for name in terms]
     replacements=re.compile("|".join(patterns)) if patterns else None
     pieces=_QUOTED.split(text)
-    previous=""
-    for index,piece in enumerate(pieces):
-        if index%2 and (piece[1:-1] in spoken or _INSCRIPTION.search(previous)):
-            continue
-        previous=piece
+    for index in range(0,len(pieces),2):
+        piece=pieces[index]
         if replacements:
             piece=replacements.sub(lambda match:aliases[match[0]],piece)
         piece=without_reference_wardrobe(piece,cast)
@@ -322,3 +368,170 @@ def rewrite(text,aliases,spoken=(),*,cast=(),props=(),settings=(),bound_scene=Fa
         piece=without_reference_colors(piece,REFERENCE)
         pieces[index]=DOUBLE_REFERENCE.sub(r"\1",without_clothing_colors(piece))
     return "".join(pieces)
+
+
+H3_SUBJECT_REFERENCE = "{reference}"
+
+
+def h3_subject_clause(text):
+    clause=text.strip().removesuffix(".").rstrip()
+    if clause.endswith(" "+H3_SUBJECT_REFERENCE) and clause.count(H3_SUBJECT_REFERENCE)==1:
+        return clause
+    return ""
+
+
+def h3_visual_rules(*,has_location,has_dialogue):
+    rules=["Preserve the observed action and spatial continuity. Add no unlisted people, actions, transitions, subtitles, overlays, or watermarks."]
+    if has_location:
+        rules.append("Use location references for the layout and set dressing. Follow each shot's camera placement and framing.")
+    rules.append("Keep the camera and subjects on the indicated sides of physical boundaries. "
+                 "Keep frame-edge entrances within the established space. Show a boundary crossing only at the point described in the shot.")
+    if has_dialogue:
+        rules.append("Speak only the scripted lines within their marked time windows.")
+    return rules
+
+
+def h3_dialogue_only(text):
+    text=_H3_AUDIO_SECTION.sub(lambda match:H3_NO_SOUNDSCAPE+("\n" if match[0].endswith("\n") else ""),text)
+    text=_H3_MUSIC_SECTION.sub(lambda match:H3_NO_MUSIC+("\n" if match[0].endswith("\n") else ""),text)
+    return "\n".join(H3_AUDIO_RULE if line==_H3_OLD_AUDIO_RULE else line for line in text.split("\n"))
+
+
+def h3_brand_replacement(line):
+    brand,design=line.split(" → ",1)
+    design=design.rstrip(".")
+    return (f"When a brand is essential to the story, use {design}." if brand.startswith("Otherwise")
+            else f"For the story-essential brand {brand}, use {design}.")
+
+
+def h3_submission(prompt, references=(), images=None, *, task_types="reference generation", subject_definitions=None):
+    """Render the preview in MiniMax's prompt structure and language conventions."""
+    if prompt.lstrip().startswith(("subject_definitions:", "integrated_multimodal_description:")):
+        return h3_dialogue_only(prompt)
+    has_dialogue=bool(_DIALOGUE.search(prompt))
+    images=images or {}
+    subject_definitions=subject_definitions or {}
+    definitions=[]
+    subjects={}
+    pictures={}
+    subject_by_identity={}
+    subject_sources=defaultdict(dict)
+    retained=[]
+    for entry in references:
+        picture=entry["label"]
+        if not entry["asset_ids"]:
+            retained.append((picture,"partially_preserved - Its specified composition guides the target shot."))
+        for key in entry["asset_ids"]:
+            tile=entry.get("tiles",{}).get(key)
+            token=f"{picture}第{tile}格" if tile else picture
+            source=f"{picture}, tile {tile}" if tile else picture
+            pictures[token]=source
+            if not (clause:=h3_subject_clause(subject_definitions.get(key,""))):
+                continue
+            asset=images[key]
+            identity=("character",asset.get("parent") or key) if asset["kind"]=="characters" else (asset["kind"],key)
+            subject=subject_by_identity.get(identity)
+            if subject is None:
+                subject=f"<Subject {len(subject_by_identity)+1}>"
+                subject_by_identity[identity]=subject
+            subjects[token]=subject
+            definition_source=f"tile {tile} of {picture}" if tile else picture
+            subject_sources[subject].setdefault(clause,{})[definition_source]=None
+    for subject,sources in subject_sources.items():
+        clauses=[]
+        for clause,refs in sources.items():
+            *other_refs,last_ref=refs
+            source=" and ".join([", ".join(other_refs),last_ref]) if other_refs else last_ref
+            clauses.append(clause.replace(H3_SUBJECT_REFERENCE,source))
+        definition=f"{subject} is {clauses[0]}."
+        for clause in clauses[1:]:
+            definition+=f" The same subject is {clause}."
+        definitions.append(definition)
+        retained.append((subject,"fully_preserved - Its referenced visual identity is retained."))
+    tokens=re.compile(_QUOTED_TEXT+r"|"+REFERENCE)
+
+    def use_references(line,labels):
+        return tokens.sub(lambda match:labels.get(match[0],match[0]),line)
+
+    lines=[]
+    summary=""
+    duration=""
+    appearances=defaultdict(list)
+    label_pattern=re.compile(r"<(?:Subject|Picture) \d+>")
+    number=0
+
+    def cut_time(match):
+        millis=round(float(match[1])*1000)
+        minutes,remainder=divmod(millis,60000)
+        return f"At {minutes:02d}:{remainder/1000:06.3f}, cut directly to the next camera angle."
+
+    for line in prompt.splitlines():
+        if match:=re.match(r"本段\s+(\d+(?:\.\d+)?)\s*秒",line):
+            duration=match[1]
+            continue
+        if line.startswith(H3_SUMMARY_PREFIX):
+            summary=use_references(line.removeprefix(H3_SUMMARY_PREFIX),subjects)
+            continue
+        if line.startswith(("成片要求：","项目本地化要求 · ","定稿参考：","环境声：")):
+            continue
+        if line.startswith(("本镜使用","画内现场人物只限","画内主要角色只限","本镜无已绑定的参考资产", "说话人可见时口型")):
+            continue
+        if line.startswith(("同一 [Shot] 内", "衔接：")):
+            continue
+        if line.startswith("Remove real-world brand names, logos"):
+            line=H3_BRAND_RULE
+        elif " → " in line and ", an original " in line:
+            line=h3_brand_replacement(line)
+        if heading:=EDITOR_SHOT.match(line):
+            body=line[heading.end():]
+            continuous=number>0 and body.startswith(CONTINUOUS_CAMERA)
+            if continuous:
+                lead=""
+                body=body.removeprefix(CONTINUOUS_CAMERA)
+            else:
+                number+=1
+                lead=f"[Shot {number}]"
+            timestamp=re.search(r"[（(](\d+(?:\.\d+)?)\s*–",heading[0])
+            if timestamp and (number>1 or continuous):
+                millis=round(float(timestamp[1])*1000)
+                minutes,remainder=divmod(millis,60000)
+                lead=f"{lead} At {minutes:02d}:{remainder/1000:06.3f},".lstrip()
+            body=re.sub(r"^本镜无已绑定的参考资产。", "", body)
+            body=body.replace("，每名角色只出现一次，画外人物不得入画。","。")
+            body=re.sub(r"^本镜使用[^。]*。", "", body)
+            body=re.sub(r"画内(?:主要角色|现场人物)只限[^。]*。", "", body)
+            body=body.replace("背景群众按本镜描述出现，群众不得沿用有定稿角色的脸与服装。",
+                              "Background extras may appear as described, but must not reuse referenced characters' faces or costumes.")
+            body=re.sub(r"本镜在约\s*(\d+(?:\.\d+)?)\s*秒切到另一机位，直接硬切。",cut_time,body)
+            line=(lead+" "+body).strip()
+        if heading:
+            # Track subject aliases for retention, while sending the specific image slot in each beat.
+            for label in dict.fromkeys(label_pattern.findall(use_references(line,subjects))):
+                if not appearances[label] or appearances[label][-1]!=number:
+                    appearances[label].append(number)
+        line=use_references(line,pictures)
+        if line and (not lines or line!=lines[-1]):
+            lines.append(line)
+    has_location=any(images.get(key,{}).get("kind")=="settings" for entry in references for key in entry["asset_ids"])
+    rules=" ".join(h3_visual_rules(has_location=has_location,has_dialogue=has_dialogue))
+    style="The target is a live-action dramatic scene with naturalistic performances and source-matched camera framing."
+    if duration:
+        style=f"The target is a {duration}-second live-action dramatic scene with naturalistic performances and source-matched camera framing."
+    sections=[]
+    if definitions:
+        if not summary:
+            summary="The target recreates the source shot sequence using the supplied visual references."
+        retention=[]
+        for label,description in retained:
+            shots=", ".join(f"[Shot {n}]" for n in appearances.get(label,()))
+            location=f" (appears in {shots})" if shots else ""
+            retention.append(f"{label}{location}: {description}")
+        sections.extend(["subject_definitions:",*definitions,
+                         "summary:",f"[{task_types}] {summary}".rstrip(),
+                         "retention_analysis:",*retention,
+                         "detailed_description:",style,rules])
+    else:
+        sections.extend(["integrated_multimodal_description:",style,rules])
+        if summary and references:
+            sections.append(summary)
+    return "\n".join([*sections,H3_AUDIO_RULE,*lines,H3_NO_SOUNDSCAPE,H3_NO_MUSIC])

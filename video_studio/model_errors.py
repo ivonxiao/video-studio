@@ -50,9 +50,11 @@ def schema_details(exc,secret,*,limit=3):
                   "missing_visible_characters":"已有出场证据，请补充画面中可见的角色和造型"}
     issues=[]
     for error in exc.errors(include_input=False,include_url=False,include_context=True)[:limit]:
-        path=".".join(str(value) for value in error["loc"]) or "JSON"
+        path=".".join(str(value) for value in error["loc"]) or "输出"
         kind=error["type"]
         description=descriptions.get(kind,safe_text(kind,secret))
+        if kind in {"beat_character_count_mismatch","shot_asset_reference","shot_description_language"}:
+            description=safe_text(error["msg"],secret)
         length=(error.get("ctx") or {}).get("max_length")
         if kind=="string_too_long" and isinstance(length,int):
             description=f"string_too_long，最多 {length} 字符，请压缩描述"
@@ -92,8 +94,8 @@ def diagnostic(exc, config, stage, images):
     if isinstance(exc,APIConnectionError):
         return fail('模型连接失败','客户端未收到 HTTP 响应。','请检查接口地址、网络和代理设置。')
     if isinstance(exc,ValidationError):
-        return fail('模型返回格式不符合要求',schema_details(exc,secret),
-                    '请根据字段说明检查结构化输出，或从已保存的进度重试。',category="schema_validation")
+        return fail('模型文本中的字段不符合要求',schema_details(exc,secret),
+                    '请核对提示中的字段内容，或从已保存的进度重试。',category="schema_validation")
     if isinstance(exc,(JSONDecodeError,APIResponseValidationError)):
         return fail('模型接口响应格式错误','响应不是所选协议要求的 JSON 结构。','请检查接口地址和协议是否匹配。')
     return fail('模型接口调用失败',type(exc).__name__,'请核对接口协议及模型服务状态。')

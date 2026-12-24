@@ -1,9 +1,14 @@
 import React from 'react';
 
+export function imageFailureTitle(failure,fallback='生图失败'){
+  if(!failure)return fallback.replace(/^(?:gpt-image|seedream) (?=生图|拒绝请求（HTTP)/,'');
+  const model=failure.model?.trim();
+  return `${model?model+' ':''}生图失败（HTTP ${failure.http_status}）`;
+}
+
 export function ImageFailureDetails({failure}){
   const fields=[
     [failure.legacy?'中断位置（按队列）':'资产',failure.asset_name],
-    ['模型',failure.model],
     ['接口',failure.endpoint],
     ['错误码',failure.code],
     ['参数',failure.param],

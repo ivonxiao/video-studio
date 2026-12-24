@@ -70,14 +70,14 @@ def pieces(clip):
 
 
 def render(manager,run,ep,folder,index,clip,services):
-    from .productions import UnknownSubmission
+    from .render_services import SubmissionFailure
     if "parts" not in clip:
         clip["parts"] = pieces(clip)
     for n,part in enumerate(clip["parts"]):
         if part.get("done"):
             continue
-        if part.get("submitting"):
-            raise UnknownSubmission("视频生成受理状态未知，请核对该段的 Runway 任务。")
+        if part.pop("submitting",None) and not part.get("task"):
+            raise SubmissionFailure("上次视频生成请求未完成。可以重新生成。")
         if not part.get("task"):
             refs = reference_boards(folder.parent,run,part.get("asset_ids",clip.get("asset_ids")))
             path = media.input_clip(folder,f"cast-{index}-{n}",part,cast=True)

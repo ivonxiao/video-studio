@@ -6,21 +6,23 @@ from .casting_context import character_reference_names
 
 
 WEARABLES = {
-    "eyewear": ("太阳眼镜","护目镜","眼镜","墨镜","风镜"),
-    "headwear": ("棒球帽","遮阳帽","安全帽","礼帽","帽子"),
-    "mask": ("口罩","面罩"),
-    "earwear": ("耳饰","耳环","耳钉","耳机"),
+    "eyewear": ("太阳眼镜","护目镜","眼镜","墨镜","风镜","sunglasses","goggles","glasses","shades"),
+    "headwear": ("棒球帽","遮阳帽","安全帽","礼帽","帽子","baseball cap","sun hat","helmet","hat"),
+    "mask": ("口罩","面罩","face mask","mask"),
+    "earwear": ("耳饰","耳环","耳钉","耳机","earrings","ear studs","earphones","earbuds"),
 }
 TERMS = {term:category for category,terms in WEARABLES.items() for term in terms}
-ITEM = r"(?:透明|无框|有框|细框|防护)?(?:"+"|".join(sorted(TERMS,key=len,reverse=True))+")"
-WEARING = re.compile(rf"(?P<action>佩戴着?|(?<![未没不])戴着|戴上|头戴|重新戴回)\s*(?:一[副顶对只])?(?P<item>{ITEM})")
-NOT_WORN = re.compile(rf"(?:没有|没|未|不再)\s*(?:佩戴着?|戴着?)\s*(?P<item>{ITEM})")
+ITEM = r"(?:透明|无框|有框|细框|防护)?(?:"+"|".join(re.escape(term) for term in sorted(TERMS,key=len,reverse=True))+")"
+WEARING = re.compile(rf"(?P<action>佩戴着?|(?<![未没不])戴着|戴上|头戴|重新戴回|puts on|put on|putting on|puts back on|wears?|wearing)\s*(?:一[副顶对只]|(?:the|his|her|their)\s+)?(?P<item>{ITEM})",re.I)
+NOT_WORN = re.compile(rf"(?:没有|没|未|不再)\s*(?:佩戴着?|戴着?)\s*(?P<item>{ITEM})|(?:is|are|was|were)?\s*(?:not wearing|no longer wearing)\s+(?:(?:the|his|her|their)\s+)?(?P<english_item>{ITEM})",re.I)
 TAKING_OFF = re.compile(
     rf"(?:(?:用)?[左右]手)?(?:摘下|摘掉|取下|脱下|拿下)[^，。；、→]{{0,14}}?(?P<item>{ITEM})"
     rf"|(?:将|把)(?P<first_item>{ITEM})[^，。；、→]{{0,14}}?(?:摘下|摘掉|取下|脱下)"
+    rf"|(?:takes? off|removes?|removed|removing|takes? out|takes? down)\s+(?:(?:the|his|her|their)\s+)?(?P<english_item>{ITEM})"
+    rf"|(?P<english_first_item>{ITEM})[^,.;]{{0,18}}?(?:takes? off|removes?|removed|is removed)",re.I
 )
 PHASES = ("opening","change","closing")
-CUT = re.compile(r"转场至|场景切换至|次日|第二天|数小时后|几小时后|多年后|闪回")
+CUT = re.compile(r"转场至|场景切换至|次日|第二天|数小时后|几小时后|多年后|闪回|scene changes to|the next day|hours later|years later|flashback",re.I)
 
 
 @dataclass(frozen=True)
@@ -74,7 +76,7 @@ def plan(ep,catalog):
             value=reading.get(phase,"")
             phase_subject=identify(value,people,names,subject)
             absent=list(NOT_WORN.finditer(value))
-            events=[(m,"put_on" if m["action"] in {"戴上","重新戴回"} else "worn")
+            events=[(m,"put_on" if m["action"].lower() in {"戴上","重新戴回","puts on","put on","putting on","puts back on"} else "worn")
                     for m in WEARING.finditer(value) if not any(a.start()<=m.start()<a.end() for a in absent)]
             events.extend((m,"off") for m in absent)
             events.extend((m,"remove") for m in TAKING_OFF.finditer(value))
@@ -85,8 +87,10 @@ def plan(ep,catalog):
                     continue
                 look=people[actor]
                 worn=action in {"worn","put_on"}
-                item=(match["item"] or match["first_item"]) if action=="remove" else match["item"]
-                family=next(TERMS[term] for term in sorted(TERMS,key=len,reverse=True) if item.endswith(term))
+                item=next((match[name] for name in ("item","first_item","english_item","english_first_item")
+                           if name in match.groupdict() and match[name]),None)
+                family=next(TERMS[term] for term in sorted(TERMS,key=len,reverse=True)
+                            if item.casefold().endswith(term.casefold()))
                 key=(actor,family)
                 prior=carried.get(key)
                 if prior and prior.look!=look:
@@ -105,7 +109,7 @@ def plan(ep,catalog):
     return rows
 
 
-def prompt_lines(row,cast,*,includes_change,after_change):
+def prompt_lines(row,cast,*,includes_change,after_change,english=False):
     details=[]
     start=row["after"] if after_change else row["before"]
     for key in dict.fromkeys([*start,*row["after"]]):
@@ -115,12 +119,18 @@ def prompt_lines(row,cast,*,includes_change,after_change):
         before=start.get(key)
         after=row["after"].get(key)
         if includes_change and key in row["changes"] and after is not None:
-            action=f"的{after.item}按本镜记录的摘戴顺序和前后状态呈现"
+            action=((" puts on" if after.worn else " removes")+f" the {after.item} in the observed order, matching its opening and closing state"
+                    if english else f"的{after.item}按本镜记录的摘戴顺序和前后状态呈现")
         elif before is None or (after and before.worn!=after.worn):
             continue
         elif before.worn:
-            action=f"全镜保持佩戴{before.item}"
+            action=(f" keeps the {before.item} on throughout the shot" if english else f"全镜保持佩戴{before.item}")
         else:
-            action=f"全镜保持未佩戴{before.item}，画面只呈现本镜明确指定的配件动作"
+            action=(f" keeps the {before.item} off throughout the shot and shows only explicitly described accessory actions"
+                    if english else f"全镜保持未佩戴{before.item}，画面只呈现本镜明确指定的配件动作")
         details.append(cast[role]+action)
-    return "配件佩戴以本镜状态为准："+"；".join(details)+"。" if details else ""
+    if not details:
+        return ""
+    if english:
+        return "Accessory continuity: "+"; ".join(details)+"."
+    return "配件佩戴以本镜状态为准："+"；".join(details)+"。"

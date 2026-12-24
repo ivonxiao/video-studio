@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Drawer, Empty, Input, Mentions, Modal, Progress, Select, Space, Spin, Steps, Table, Tag, message } from 'antd';
+import { Alert, Button, Drawer, Empty, Input, InputNumber, Mentions, Modal, Popconfirm, Progress, Select, Space, Spin, Steps, Table, Tag, message } from 'antd';
 
 import {ArrowRightOutlined, PlayCircleFilled, SettingOutlined, VideoCameraOutlined} from '@ant-design/icons';
 import {AssetMergeLimit,AutoReviewLimits,defaultAssetMergeLimit,defaultAutoReview,LimitInput} from './attempts.jsx';
@@ -7,7 +7,7 @@ import Director from './director.jsx';
 import ModelSettings from './model-settings.jsx';
 import {ImagePreviewProvider,PreviewButton} from './image-preview.jsx';
 import {marketLabel as version} from './market.js';
-import {ImageFailureDetails} from './image-failure.jsx';
+import {ImageFailureDetails,imageFailureTitle} from './image-failure.jsx';
 import EpisodeTimeline from './episode-timeline.jsx';
 import {useRecentResult} from './result-notice.js';
 import {photoApprovalStep} from './asset-guidance.js';
@@ -35,9 +35,10 @@ const preparingStoryboard = run => run?.pipeline==='native_av'&&run.board?.relea
   !run.video_confirmed&&!run.video_generation_active&&!run.redrawing_image&&!run.character_names_pending&&
   !run.analyzing_background&&!run.reparsing_evidence&&!run.reparsing_episodes&&!run.dialogue_plan_pending;
 const versionOrigins={manual:'手动生成',batch:'整集或全剧生成',auto_rework:'历史自动返工'};
-const videoStatus = {waiting:'排队中', running:'生成中', failed:'待继续', uncertain:'待核对',
+const guideLabel=guide=>guide?.kind==='h3_depth_aligned'?'深度按帧对齐':'普通深度参考';
+const videoStatus = {waiting:'排队中', running:'生成中', failed:'生成失败',
   needs_services:'待配置模型', cancelled:'已中止'};
-const videoOutcome = {failed:'生成失败', needs_services:'生成待配置', uncertain:'生成待核对', cancelled:'生成已中止'};
+const videoOutcome = {failed:'生成失败', needs_services:'生成待配置', cancelled:'生成已中止'};
 const needsAssetApproval = text => text?.startsWith('请先核准分镜引用的资产');
 
 function assetForApprovalError(run,error){
@@ -75,7 +76,7 @@ function AssetImageProgress({run,current,generated,pending,designsReady,designsT
   const designing=state==='running'&&designsReady<designsTotal;
   const total=generated+pending;
   const status=run.stop_requested?'中止中':state==='queued'?'已排队':state==='running'?(generating?'正在出图':designing?'正在准备设计稿':'处理中'):
-    state==='cancelled'?'已中止':state==='failed'?'已中断':state==='uncertain'?'等待核对提交':state==='needs_services'?'等待配置模型':
+    state==='cancelled'?'已中止':state==='failed'?'生成失败':state==='needs_services'?'等待配置模型':
     waitingBases?'等待核准基础形象':pending?'等待生成':'待核准定稿';
   const currentText=run.stop_requested?(current?'正在等待「'+current.name+'」的当前请求返回。':'正在保存进度。'):generating
     ?(imageCount>1?`正在生成 ${imageCount} 张图片`:(single?'正在重新生成':'正在生成')+'「'+current?.name+'」')
@@ -126,11 +127,9 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
   const matches=req=>req?.episode===episode.id&&req.start===job.start;
   const request=run.segment_requests?.find(matches);
   const status=job.video_status;
-  const idle=['storyboard_review','review','final_review','completed'].includes(run.state)||
-    run.state==='cancelled'&&run.video_confirmed&&!run.segment_request;
   const canManage=run.can_manage_video_versions;
-  const retry=request&&!active(run)&&['failed','cancelled','needs_services'].includes(run.state);
-  const allowed=run.storyboard_current&&job.prompt&&(idle||run.video_generation_active)&&
+  const retry=request&&!active(run)&&['failed','needs_services'].includes(run.state);
+  const allowed=run.storyboard_current&&job.prompt&&(canManage||run.video_generation_active)&&
     job.dialogue.every(c=>job.prompt.includes(c.text));
   const play=versions.find(v=>v.id===preview)||selectedTake||versions.at(-1);
   const number=versions.find(v=>v.id===dialog?.id)?.number;
@@ -162,15 +161,20 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
       title={<span role="status">本段已生成 V{selectedTake.number}</span>}/>}
     {play&&<><video key={play.id} className="studio-player" controls preload="metadata" src={base+'/'+play.id+'/file'}/>
       <p>预览 V{play.number} · {((play.frames||job.frames)/24).toFixed(2)} 秒 · {play.provider_model||play.model}
-        {play.resolution&&' · 生成档位 '+play.resolution.toUpperCase()}</p>
+        {play.resolution&&' · 生成档位 '+play.resolution.toUpperCase()}
+        {play.motion_guide&&' · '+guideLabel(play.motion_guide)}
+        {play.h3_prompt_model&&' · 提示词优化 '+play.h3_prompt_model}</p>
       {play.references?.length>0&&<details key={play.id+'references'}><summary>查看此版本提交的参考图顺序</summary>
         <ul>{play.references.map(ref=><li key={ref.label}>{ref.label} · {ref.name}</li>)}</ul></details>}
       <details key={play.id+'prompt'}><summary>查看此版本的生成提示词</summary><pre style={{whiteSpace:'pre-wrap'}}>{play.prompt}</pre></details></>}
-    {versions.some(v=>v.id===selected&&v.prompt!==job.prompt)&&<p>当前提示词已有修改。重新生成本段后可预览修改效果。</p>}
+    {selectedTake&&(selectedTake.motion_guide?.instruction
+      ?selectedTake.prompt.replace(selectedTake.motion_guide.instruction+'\n',''):selectedTake.prompt)!==job.prompt&&
+      <p>当前提示词已有修改。重新生成本段后可预览修改效果。</p>}
     {versions.slice().reverse().map(v=><div key={v.id}><Space>
       <Button type="link" onClick={()=>setPreview(v.id)}>预览 V{v.number}</Button>
       <span>{new Date(v.created).toLocaleString()}</span>
       {versionOrigins[v.origin]&&<Tag>{versionOrigins[v.origin]}{v.rework_shot&&' · 镜头 '+v.rework_shot}</Tag>}
+      {v.motion_guide&&<Tag>{guideLabel(v.motion_guide)}</Tag>}
       {selected===v.id?<Tag color="green">已选用</Tag>:<Button disabled={busy||!canManage} onClick={()=>confirm('use',v.id)}>选用</Button>}
       <Button type="link" danger disabled={busy||!canManage} onClick={()=>confirm('delete',v.id)}>删除 V{v.number}</Button>
     </Space></div>)}
@@ -291,7 +295,7 @@ function SegmentPromptEditor({draft,onChange,images,shots,request,promptUrl,save
   </div>;
 }
 
-function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpisode,navigate,stopAction,openAsset}){
+function ShotPlan({project,run,path,act,busy,request,openVideoSettings,episodeId,openEpisode,navigate,stopAction,openAsset}){
   const [chosenEpisode,setChosenEpisode]=useState(null);
   const [selected,setSelected]=useState(null);
   const [confirm,setConfirm]=useState(null);
@@ -301,10 +305,30 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
   const [nameRevision,setNameRevision]=useState(null);
   const [nameError,setNameError]=useState('');
   const [edit,setEdit]=useState(null);
+  const [reparseStates,setReparseStates]=useState({});
   const [saveError,setSaveError]=useState('');
   const [lineEdit,setLineEdit]=useState(null);
   const [dialogueFocus,setDialogueFocus]=useState(null);
   const [notice,noticeContext]=message.useMessage();
+  const [sampleFps,setSampleFps]=useState(project.storyboard_sample_fps??null);
+  const [savingFps,setSavingFps]=useState(false);
+  const [fpsError,setFpsError]=useState('');
+  useEffect(()=>{
+    let active=true;
+    request(appPath('/api/projects/'+project.id))
+      .then(data=>{if(active)setSampleFps(data.storyboard_sample_fps??null);})
+      .catch(error=>{if(active)setFpsError(error.message);});
+    return ()=>{active=false;};
+  },[project.id,request]);
+  async function saveSampleFps(){
+    setSavingFps(true);setFpsError('');
+    try{
+      await request(appPath('/api/projects/'+project.id+'/storyboard-sampling'),'PUT',
+        {storyboard_sample_fps:sampleFps});
+      notice.success({content:'已保存本剧分镜抽帧 FPS',duration:10});
+    }catch(error){setFpsError(error.message);}
+    finally{setSavingFps(false);}
+  }
   const wasBulkGeneration=useRef(false);
   useEffect(()=>{
     if(wasBulkGeneration.current&&!run.video_generation_active&&!run.video_confirmed&&run.note){
@@ -318,7 +342,7 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
   const total=run.episodes.reduce((n,ep)=>n+(ep.jobs||[]).length,0);
   const job=jobs[selected];
   const review=run.state==='storyboard_review';
-  const canEditDialogue=job?.can_edit_references&&!run.segment_mode;
+  const canEditDialogue=job?.can_edit_references&&!run.segment_mode&&!run.video_generation_active;
   const chooseScope=review||run.state==='review'||run.state==='cancelled'&&run.video_confirmed&&!run.segment_request;
   const shotCount=run.episodes.reduce((n,e)=>n+e.clips.length,0);
   const sourceReady=shotCount>0 && run.source_shots_read===shotCount;
@@ -356,6 +380,22 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
   const waitingCount=generationJobs.filter(job=>job.video_status==='waiting').length;
   const assemblingVideo=run.video_generation_active&&!run.segment_mode&&!runningCount&&!waitingCount&&!run.video_preparing_references;
   const promptUrl=job&&path+'/'+run.id+'/episodes/'+episode.id+'/jobs/'+job.start+'/prompt';
+  const reparseKey=job&&episode.id+'/'+job.start;
+  const reparseState=reparseStates[reparseKey];
+  const reparsing=!!reparseState?.pending;
+  function reparseStoryboard(){
+    const key=reparseKey;
+    setReparseStates(values=>({...values,[key]:{pending:true}}));
+    void act(promptUrl.replace(/\/prompt$/,'/reparse-storyboard'),{revision:run.board.revision},
+      error=>setReparseStates(values=>({...values,[key]:{error:error.message}})),
+      {background:true}).then(saved=>{
+        if(saved){
+          setReparseStates(values=>({...values,[key]:null}));
+          notice.success({content:`第 ${episode.position} 集第 ${selected+1} 段分镜已重新解析`,duration:10});
+        }
+      });
+  }
+
   function openAssetIssue(error){
     openAsset(assetForApprovalError(run,error)?.id);
   }
@@ -411,6 +451,12 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
         disabled={busy||!!run.segment_request||!['design','needs_model','needs_services','storyboard_review','review','final_review','completed'].includes(run.state)}
         options={(run.resolution_options||[]).map(value=>({value,label:value.toUpperCase()}))}
         onChange={resolution=>act(path+'/'+run.id+'/video-resolution',{resolution,revision:run.board.revision})}/></label></Space>;
+  const samplingControls=<Space wrap>
+      <label htmlFor="storyboard-sample-fps">本剧分镜抽帧 FPS</label>
+      <InputNumber id="storyboard-sample-fps" min={1} max={12} step={0.5} value={sampleFps}
+        placeholder="默认约 1.54" style={{width:128}} disabled={savingFps} onChange={setSampleFps}/>
+      <Button loading={savingFps} disabled={busy} onClick={saveSampleFps}>保存抽帧设置</Button>
+  </Space>;
   return <section id="shot-plan" className="studio-card stage-card">
     {noticeContext}
     <div className="pane-title"><h2>{episodeId?'第 '+episode.position+' 集':'分镜与提示词'}</h2>
@@ -436,17 +482,21 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
         {['failed','needs_services'].includes(run.state)&&(!failedAsset||failedAssetResolved)&&<Button size="small" loading={busy}
           onClick={()=>act(path+'/'+run.id+'/resume',{})}>继续生成</Button>}
       </Space>}/>}
+    {!total&&<div className="storyboard-toolbar-row">{samplingControls}</div>}
+    {fpsError&&<Alert type="error" showIcon title={fpsError}/>}
     {preparing?<Alert type="info" showIcon
       title={sourceReady?'正在整理分镜提示词':'正在解析分镜 · '+(run.source_shots_read||0)+' / '+shotCount+' 个镜头'}
       action={stopAction}/>:
-      shotCount>0&&(!sourceReady||!run.storyboard_current||!total)&&<Space wrap>
+      shotCount>0&&(!sourceReady||!run.storyboard_current||!total)&&<div className="storyboard-toolbar-row">
+        <p>{run.board?.released?'逐镜原片记录 '+(run.source_shots_read||0)+' / '+shotCount:'核准资产后可解析分镜。'}</p>
         <Button disabled={busy||!run.restart_options?.prepare_storyboard}
           onClick={()=>act(path+'/'+run.id+'/agent',{action:'read_source_shots',revision:run.board.revision})}>解析分镜</Button>
-        <span>{run.board?.released?'逐镜原片记录 '+(run.source_shots_read||0)+' / '+shotCount:'核准资产后可解析分镜。'}</span>
-      </Space>}
-    {total?<><Space wrap><Select aria-label="查看分集分镜" value={episode.id} onChange={selectEpisode}
+      </div>}
+    {total?<><div className="storyboard-toolbar-row"><Space wrap><Select aria-label="查看分集分镜" value={episode.id} onChange={selectEpisode}
       options={run.episodes.map(ep=>({value:ep.id,label:'第 '+ep.position+' 集'}))}/>
       <span>{episode.clips.length} 个原片镜头 · {jobs.length} 个分段</span>
+    </Space></div>
+    <div className="storyboard-toolbar-row"><Space wrap>
       {!episodeId&&<Button disabled={!jobs.length} onClick={()=>openEpisode(episode.id)}>打开本集工作台</Button>}
       {run.can_localize_character_names&&<Button disabled={busy} onClick={()=>{
         setNameError('');setNameRevision(run.board.revision);
@@ -460,7 +510,9 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
         <Button type="primary" disabled={busy||!chooseScope||!!currentBlocker} onClick={()=>confirmGeneration(episode)}>
           {episodeHasVersions?'继续生成本集':'生成本集'}</Button>}
       {seriesNeedsVideo&&<Button disabled={busy||!chooseScope||seriesBlocked} onClick={()=>confirmGeneration()}>
-          生成全剧</Button>}</Space>
+          生成全剧</Button>}
+      {samplingControls}
+    </Space></div>
       <>
         {!preparing&&!chooseScope&&!run.can_manage_video_versions&&<p className="production-caption">{active(run)?'当前任务结束后可提交整集或全剧生成。':'分镜准备完毕后可提交生成。'}</p>}
         {(chooseScope||run.can_manage_video_versions)&&(currentBlocker||durationWarnings.length>0)&&<div className="production-caption">
@@ -537,7 +589,7 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
         }}
         closable={!edit&&!lineEdit} keyboard={!edit&&!lineEdit} size="large" title={'第 '+episode.position+' 集 · 分段 '+(Number(selected)+1)}>
         {job&&<><SegmentVersions key={episode.id+job.start} run={run} episode={episode} job={job} path={path} act={act}
-          busy={busy||!!edit||!!lineEdit} openVideoSettings={openVideoSettings} openAssets={openAssetIssue} notice={notice}/>
+          busy={busy||reparsing||!!edit||!!lineEdit} openVideoSettings={openVideoSettings} openAssets={openAssetIssue} notice={notice}/>
           <SegmentReferenceImages references={edit?.references||job} images={run.board.images} path={path+'/'+run.id}
             draft={!!edit?.references} updating={!!edit?.references&&edit.text!==edit.validatedText}/>
           {job.source_shots?.length>0&&<details className="source-shot-notes"><summary>原片动作、拍摄与识别引用</summary>
@@ -578,7 +630,15 @@ function ShotPlan({run,path,act,busy,request,openVideoSettings,episodeId,openEpi
             {!line.dialogue_window&&line.timing&&<p>生成段内 {line.timing.at}–{line.timing.finish_by} 秒 · 成片可用 {line.timing.screen_seconds} 秒 · 折算 {line.timing.characters_per_second} 字符/秒
               {line.timing.crosses_cut&&<Tag color="orange">原句跨分段，整句安排在本段</Tag>}</p>}</div>):<p>{run.dialogue_ready?'本段无台词':'等待台词解析'}</p>}
           <div id="segment-video-prompt" tabIndex={-1} className="pane-title"><h3>完整视频提示词 {job.prompt_edited&&<Tag>已修改</Tag>}</h3>
-            {job.can_edit_references&&!edit&&<Button disabled={busy||!!lineEdit} onClick={()=>openPrompt()}>编辑提示词</Button>}</div>
+            {job.can_edit_references&&!edit&&<Space>
+              <Button disabled={busy||reparsing||!!lineEdit} onClick={()=>openPrompt()}>编辑提示词</Button>
+              <Popconfirm title="重新解析本段分镜？" description="重新分析本段原片镜头，并用新提示词覆盖本段现有提示词（包括手动修改）。已有视频版本会保留。"
+                key={reparseKey} okText="重新解析" cancelText="取消" disabled={busy||reparsing||!!lineEdit}
+                onConfirm={reparseStoryboard}>
+                <Button disabled={busy||reparsing||!!lineEdit} loading={reparsing}>重新解析本段分镜</Button>
+              </Popconfirm>
+            </Space>}</div>
+          {reparseState?.error&&<Alert type="error" showIcon title={reparseState.error}/>}
           {selectedDialogueIssues.length>0&&<Alert showIcon type="warning" title="本段对白需要对应提示词"
             description={<><ul>{selectedDialogueIssues.map(issue=><li key={issue.line_index}>{issue.message}</li>)}</ul>
               <p>按说话顺序将每句对白写在引号内，保存时会同步更新台词。</p></>}/>}
@@ -625,7 +685,7 @@ function Episodes({ run, path, openEpisode }) {
           已转绘 {ep.clips.filter((c) => c.done).length} / {ep.clips.length} 个片段
           {ep.audio === false && ' · 原集无音轨'}
         </summary><ol>{ep.clips.map((c, i) => <li key={i}>片段 {i + 1} · {clock(c.start)} – {clock(c.end)}
-          {' · '}{c.done ? '已完成' : c.uncertain && run.state === 'uncertain' ? '待核对提交' : '待完成'}</li>)}</ol></details>}
+          {' · '}{c.done?'已完成':'待完成'}</li>)}</ol></details>}
       </li>)}
     </ol>
     <Drawer open={!!preview} onClose={() => setPreview(null)} size="large" title={preview && '第 ' + preview.position + ' 集 · ' + version(run)}>
@@ -644,10 +704,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [settings, setSettings] = useState(false);
-  const [resolve, setResolve] = useState(false);
   const [confirmImageResume,setConfirmImageResume]=useState(false);
   const [confirmStop,setConfirmStop]=useState(false);
-  const [taskId, setTaskId] = useState('');
   const [source,setSource]=useState(null);
   const [commissionOpen,setCommissionOpen]=useState(false);
   const [brief,setBrief]=useState('');
@@ -692,14 +750,14 @@ export default function Production({ project, request, uploading, dirty, beginRe
     return load();
   },[runId,load]);
   const ready = !!(project.videos.length && project.country && project.locale && !uploading && !dirty);
-  async function act(url, body, onError) {
-    setBusy(true); setError('');
+  async function act(url, body, onError, {background=false}={}) {
+    if(!background){setBusy(true);setError('');}
     try {
       const next = await request(url, 'POST', body);
       sequence.current++;
       if (mounted.current) {
         setRuns((old) => [next, ...(old || []).filter((r) => r.id !== next.id)]);
-        setSelected(next.id);
+        if(!background)setSelected(next.id);
 
       }
       return true;
@@ -708,7 +766,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
       else setError(e.message);
       return false;
     }
-    finally { setBusy(false); }
+    finally { if(!background)setBusy(false); }
   }
   async function applyVideoModel(model){
     let failure;
@@ -757,7 +815,6 @@ export default function Production({ project, request, uploading, dirty, beginRe
   const currentImage=showImageProgress&&waiting
     ?run.board.images[run.generating_asset_id]||(run.state==='queued'?run.board.images[run.redrawing_image]||pendingArt[0]:null)
     :null;
-  const uncertainImages=run?.state==='uncertain'?(run.generating_asset_ids?.length||0):0;
   const stopAction=waiting&&<Button danger size="small" disabled={busy||run.stop_requested}
     onClick={()=>setConfirmStop(true)}>{run.stop_requested?'已请求中止':'中止制作'}</Button>;
   const imageProgress=showImageProgress&&<AssetImageProgress run={run} current={currentImage} generated={generatedArt.length}
@@ -773,8 +830,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
     if(run.state==='needs_model')return ['连接视觉模型',()=>openModel(()=>resume())];
     if(run.state==='needs_services')return [needsSpeech?'配置原片转写':'配置制作模型',()=>setSettings(true)];
     if(run.state==='unsupported')return ['修改目标语言',()=>navigate('setup')];
-    if(run.state==='uncertain')return ['核对提交记录',()=>setResolve(true)];
-    if(['failed','cancelled'].includes(run.state))return ['继续制作',()=>imageFailure||showImageProgress?setConfirmImageResume(true):resume()];
+    if(run.state==='cancelled')return [null,null];
+    if(run.state==='failed')return ['继续制作',()=>imageFailure||showImageProgress?setConfirmImageResume(true):resume()];
     if(waiting)return [null,null];
     if(run.pipeline==='archived')return [run.state==='completed'?'查看分集成片':'返回当前版本',()=>run.state==='completed'?navigate('delivery'):setSelected(null)];
     if(['review','final_review','completed'].includes(run.state))return [run.state==='completed'?'查看分集成片':'审看分集成片',()=>navigate('delivery')];
@@ -787,13 +844,13 @@ export default function Production({ project, request, uploading, dirty, beginRe
     run?.state==='archived'?'历史制作记录':run?.state==='completed'?'整剧已完成':run?.state==='final_review'?'整剧成片已就绪':
     run?.state==='review'?'分集成片已就绪':run?.state==='failed'?'制作中断，可继续上次任务':
     run?.state==='cancelled'?'制作已中止':run?.stop_requested?'等待当前请求返回后中止':
-    run?.state==='uncertain'?'需要核对上次提交':run?.state==='unsupported'?'当前配音语言暂未支持':
+    run?.state==='unsupported'?'当前配音语言暂未支持':
     waiting?(run.character_auto_reviewing?'正在自动复核角色':run.character_rechecking?'正在复核角色归属':run.analyzing_background?'正在补析剧情背景':run.reparsing_episodes?'正在重新解析指定分集':run.reparsing_evidence?'正在重新解析待定位资产':
       run.redrawing_image?'正在转绘选中的资产图':preparingStoryboard(run)?'正在解析分镜':
       stage===0?'Agent 正在解析分集素材':stage===1?'正在生成资产定稿':'正在制作分集'):
     phase==='plan'?'资产计划等待确认':phase==='identities'?'基础形象等待核准':
     phase==='art'?'造型与场景等待定稿':art.length?'资产等待定稿':'准备整剧制作委托';
-  const description=run?.analyzing_background?'正在读取已保存的分集资产与剧情记录。':run?.model_failure?'':run?.note || (phase==='plan'?'已整理跨集身份、造型和原片证据，可以先生成资产定稿。':
+  const description=run?.analyzing_background?'正在读取已保存的分集资产与剧情记录。':run?.model_failure?'':imageFailure?imageFailureTitle(imageFailure):run?.note || (phase==='plan'?'已整理跨集身份、造型和原片证据，可以先生成资产定稿。':
     phase==='identities'?'核准关联角色的基础形象后，可以生成对应造型和含人物的照片。':
     phase==='art'?'确认资产定稿后，工作台将准备台词与分镜提示词。':
     run?.state==='completed'?'可按集在线播放或下载 MP4。':
@@ -811,9 +868,9 @@ export default function Production({ project, request, uploading, dirty, beginRe
   const pendingScreen=<div className="studio-card task-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={heading}/>
     <p>{description}</p><Space wrap>{actionLabel&&<Button type="primary" onClick={action}>{actionLabel}</Button>}{footer}{stopAction}</Space></div>;
   const showsStoryboard=['art','identities','production','delivery','completed'].includes(phase);
-  const assetsContinuation=['failed','uncertain','unsupported','cancelled'].includes(run?.state);
+  const assetsContinuation=['failed','unsupported','cancelled'].includes(run?.state);
   const imageFailureNotice=imageFailure&&<Alert type="error" showIcon
-    title={imageFailure.provider+' 生图失败（HTTP '+imageFailure.http_status+'）'}
+    title={imageFailureTitle(imageFailure)}
     description={<ImageFailureDetails failure={imageFailure}/>}
     action={<Space wrap><Button size="small" onClick={()=>setSettings(true)}>制作模型</Button>
       {view==='assets'&&<Button type="primary" size="small" loading={busy} onClick={action}>{actionLabel}</Button>}
@@ -827,7 +884,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     {view==='overview' && runs && <>
       <div className="production-hero studio-card">
         <div className="hero-copy"><div className="hero-status"><span className="task-line"/>{run&&!isCurrent?'历史版本 · '+version(run):'当前任务'}</div>
-          <h2 id="production-title">{heading}</h2><p>{description}</p>
+          <h2 id="production-title">{heading}</h2>{!imageFailure&&<p>{description}</p>}
           {waiting&&run?.agent?.inventory_strategy==='independent'&&phase==='planning'&&
             (run.agent.inventory_stage==='merging'?
               <p>正在跨集归并资产 · 已核对 {run.agent.asset_merge_cursor||0} / {run.agent.merge_total||0} 项</p>:
@@ -873,7 +930,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
     {!episodeRoute&&(runs?.length>1 || runs?.length>0&&!match) && view!=='setup' && <Select className="history-select" aria-label="制作记录" value={run?.id||'current'} onChange={key=>setSelected(key==='current'?null:key)}
       options={[...(!match?[{value:'current',label:'当前目标版本 · 尚未委托'}]:[]),...runs.map((r,i)=>({value:r.id,label:version(r)+' · '+r.episodes.length+' 集 · 制作记录 '+(runs.length-i)}))]}/>}
     {view==='delivery'&&run&&(!episodeRoute||run.episodes.some(ep=>ep.id===episodeRoute.episode))&&
-      <ShotPlan key={run.id+(episodeRoute?.episode||'')} run={run} path={path} act={act} busy={busy} request={request}
+      <ShotPlan key={run.id+(episodeRoute?.episode||'')} run={run} project={project} path={path} act={act} busy={busy} request={request}
         episodeId={episodeRoute?.episode} openEpisode={openEpisode} navigate={key=>{setSelected(run.id);navigate(key);}} stopAction={stopAction}
         openVideoSettings={tab=>{setSettings(tab==='storage'?'storage':'video');void load();}} openAsset={id=>{
           setRequestedAsset(id);setSelected(run.id);navigate('assets');
@@ -886,7 +943,7 @@ export default function Production({ project, request, uploading, dirty, beginRe
         title={run.state==='queued'&&!run.stop_requested?'任务已排队':heading} description={description} action={stopAction}/>}
       {imageFailureNotice}
       {!imageFailure&&assetsContinuation&&<Alert type="warning" showIcon title={heading} description={description||null}
-        action={<Button type="primary" size="small" loading={busy} onClick={action}>{actionLabel}</Button>}/>}
+        action={actionLabel&&<Button type="primary" size="small" loading={busy} onClick={action}>{actionLabel}</Button>}/>}
       {missing.length>0 && <Alert showIcon type="warning" title={heading} description={needsSpeech?
         '已识别的资产和原片截图可在下方查看。配置转写服务后，工作台将继续处理台词。':description}
         action={<Button size="small" onClick={()=>setSettings(true)}>{actionLabel}</Button>}/>}
@@ -941,14 +998,6 @@ export default function Production({ project, request, uploading, dirty, beginRe
           setSettings(false);
         }}/>
     </Modal>}
-    {resolve && <Modal open title="核对生成请求" onCancel={() => setResolve(false)} footer={null}>
-      <p>{uncertainImages?`有 ${uncertainImages} 个图片请求未返回结果。请先核对图片服务的记录，再确认重新提交。`:
-        '本机尚未收到任务编号。若视频模型已受理，请填入任务 ID 以继续获取结果。'}</p>
-      {!uncertainImages&&<Input aria-label="视频任务 ID" placeholder="视频任务 ID" value={taskId} onChange={(e) => setTaskId(e.target.value.trim())} />}
-      <Space wrap style={{marginTop: 16}}>{!uncertainImages&&<Button type="primary" disabled={!taskId} loading={busy}
-        onClick={async () => {if (await resume({task_id: taskId})) setResolve(false);}}>接回已有任务</Button>}
-        <Button loading={busy} onClick={async () => {if (await resume({resubmit:true})) setResolve(false);}}>已核对，重新提交并计费</Button></Space>
-    </Modal>}
     <Modal open={confirmImageResume} title="继续生成资产图" okText="确认继续制作" cancelText="取消"
       confirmLoading={busy} onCancel={()=>setConfirmImageResume(false)}
       onOk={async()=>{if(await resume())setConfirmImageResume(false);}}>
@@ -957,7 +1006,8 @@ export default function Production({ project, request, uploading, dirty, beginRe
     <Modal open={confirmStop} title="中止本次制作？" okText="确认中止" cancelText="取消" okButtonProps={{danger:true,disabled:!waiting||run?.stop_requested}}
       confirmLoading={busy} onCancel={()=>setConfirmStop(false)}
       onOk={async()=>{if(await act(path+'/'+run.id+'/cancel',{}))setConfirmStop(false);}}>
-      <p>工作台会保存已经得到的结果，并停止提交后续任务。供应商已受理的请求可能会继续处理和计费。</p>
+      <p>{run?.segment_mode?'已保存的成片会保留。本批未完成的分段会放弃，支持中止的服务器请求将被取消。':
+        '工作台会保存已经得到的结果，并停止提交后续任务。供应商已受理的请求可能会继续处理和计费。'}</p>
     </Modal>
   </section></ImagePreviewProvider>;
 }

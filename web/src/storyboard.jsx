@@ -2,7 +2,7 @@ import React,{useEffect,useState} from 'react';
 import {Alert,Button,Checkbox,Input,Modal,Pagination,Segmented,Space,Tag,message} from 'antd';
 import {PreviewButton} from './image-preview.jsx';
 import {marketLabel} from './market.js';
-import {ImageFailureDetails} from './image-failure.jsx';
+import {ImageFailureDetails,imageFailureTitle} from './image-failure.jsx';
 import {useRecentResult} from './result-notice.js';
 import {photoApprovalStep} from './asset-guidance.js';
 
@@ -278,13 +278,13 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
             role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>approve(role)}>核准{role.name}的形象</Button>:
             <Button size="small" disabled={busy||!canRedraw(role)} onClick={()=>openRedraw(role)}>生成{role.name}的基础形象</Button>}
         </Space>
-        {role.redraw_error&&<Alert type="error" showIcon title={role.redraw_error}/>}
+        {role.redraw_error&&<Alert type="error" showIcon title={imageFailureTitle(role.redraw_failure,role.redraw_error)}/>}
       </div>)}
       {ready&&waitingForRedraw&&<p>新图生成中，当前版仍可查看。</p>}
       {ready&&character&&!parent&&!item.casting_mode&&<p>此版基础形象使用了原片人像作为生成参考。</p>}
       {ready&&['settings','props'].includes(item.kind)&&!item.design_format&&<p>此图使用旧版{names[item.kind]}出图要求。</p>}
       {item.reference_changed&&<p>原片截图已更换。当前设计图来自上次生成。</p>}
-      {item.redraw_error&&!waitingForRedraw&&redrawState!=='cancelled'&&<Alert type="error" showIcon title={item.redraw_error}
+      {item.redraw_error&&!waitingForRedraw&&redrawState!=='cancelled'&&<Alert type="error" showIcon title={imageFailureTitle(item.redraw_failure,item.redraw_error)}
         description={item.redraw_failure&&<ImageFailureDetails failure={item.redraw_failure}/>}/>}
       {canGenerate&&<Button size="small" disabled={busy} onClick={()=>openRedraw(item)}>
         {ready||item.previous_version?'重新转绘这张图':'单独生成这张图'}</Button>}

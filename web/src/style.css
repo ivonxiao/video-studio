@@ -73,3 +73,5 @@ p { margin: 0; }
 .media-settings {max-width:620px}
 .media-settings .ant-form-item {margin-bottom:16px}
 .media-settings .ant-alert {margin:12px 0}
+
+.storyboard-toolbar-row { margin-block: 0 12px; }

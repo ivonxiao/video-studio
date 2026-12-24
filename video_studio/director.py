@@ -8,12 +8,12 @@ from uuid import UUID, uuid4
 
 import httpx
 from openai import OpenAI, OpenAIError
-from openai.lib._parsing._responses import type_to_text_format_param
 from pydantic import Field, ValidationError, field_validator
 from . import visual_inventory
 from . import asset_discovery, asset_merge, render_media as media, storyboard
-from .llm import MODEL_READ_TIMEOUT_SECONDS, structured_chat
-from .llm_usage import SCHEMA_REPAIR_INSTRUCTION, request_with_retries
+from .llm import MODEL_READ_TIMEOUT_SECONDS
+from .llm_usage import TEXT_REPAIR_INSTRUCTION, request_with_retries
+from .model_text import ModelTextError, output_instructions, read_model_text
 from .domain import StrictModel
 from .inventory_fields import InventoryFields
 from .render_services import ServiceFailure, uri
@@ -23,6 +23,7 @@ LABELS = {"characters":"角色", "settings":"场景", "props":"道具"}
 BATCH = 12
 VIDEO_DATA_URI_PREFIX = "data:video/mp4;base64,"
 INLINE_VIDEO_LIMIT_BYTES = 10_000_000
+ASSET_VIDEO_SAMPLE_FPS = 2
 
 
 class Annotation(StrictModel):
@@ -211,10 +212,13 @@ def annotate(run,folder,cmd,*,recovered=False):
 def ask(config, instructions, context, pictures, schema):
     stage={"LocalizedCast":"角色人名本地化","DialogueNames":"对白人名本地化","LocalizedNameDialogue":"本地化姓名与对白用语","DialogueFit":"目标语言对白时长适配","SourceShots":"原片逐镜动作与拍摄解析","StoryBackground":"分集剧情背景补析","AssetDesigns":"目标市场资产设计","MergeDecision":asset_merge.REVIEW_STAGE,"EpisodeScan":"分集视频资产识别","PendingScan":"待定位资产重新解析","Scan":"全剧资产解析","Translation":"目标语言台词翻译",
            "CharacterRecheck":"角色归属复核","AssetDecision":"资产疑点核查","ColorReading":"视觉连接测试"}.get(schema.__name__,"模型分析")
+    if schema.__name__=="H3SegmentPrompt":
+        stage="H3 分段提示词解析"
     if schema.__name__=="PhotoReading":
         stage="原片照片道具人物识别"
     if schema is visual_inventory.Scan and context.get("scan_phase")=="verification":
         stage="镜头静帧补查"
+    instructions+=output_instructions(schema)
 
     videos=dict.fromkeys(path for _,path in pictures if path.suffix==".mp4")
     inline={}
@@ -231,8 +235,8 @@ def ask(config, instructions, context, pictures, schema):
     with config._video_urls(remote) if remote else nullcontext({}) as uploaded:
         video_urls={**inline,**uploaded}
         def request(receipt,guidance):
-            data=dict(context,previous_schema_validation=guidance) if guidance else context
-            prompt=instructions+SCHEMA_REPAIR_INSTRUCTION if guidance else instructions
+            data=dict(context,previous_text_issue=guidance) if guidance else context
+            prompt=instructions+TEXT_REPAIR_INSTRUCTION if guidance else instructions
             return _ask(config,prompt,data,pictures,schema,stage,receipt,video_urls)
         return request_with_retries(config,stage,request,retry_server=True,retry_read_timeout=schema.__name__=="EpisodeScan")
 
@@ -241,8 +245,8 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
     def part(picture,responses):
         if picture.suffix==".mp4":
             url=video_urls[picture]
-            if responses:return {"type":"input_video","video_url":url,"fps":1}
-            return {"type":"video_url","video_url":{"url":url,"fps":1}}
+            if responses:return {"type":"input_video","video_url":url,"fps":ASSET_VIDEO_SAMPLE_FPS}
+            return {"type":"video_url","video_url":{"url":url,"fps":ASSET_VIDEO_SAMPLE_FPS}}
         if responses:return {"type":"input_image","image_url":uri(picture),"detail":"high"}
         return {"type":"image_url","image_url":{"url":uri(picture)}}
 
@@ -261,6 +265,12 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
                "content_filter":"触发内容过滤","refusal":"模型拒绝作答"}
         return output_error("模型未完成输出",known.get(reason,"接口未返回完整结果。"),
                             "请核对输出长度限制和模型服务状态。")
+    def read_output(text):
+        try:
+            return read_model_text(schema,text,validation_context)
+        except ModelTextError as exc:
+            raise output_error("模型文本缺少可用内容",safe_text(str(exc),config.api_key.get_secret_value()),
+                               "请核对文本中缺失的字段或段落后重试。",category="schema_validation") from exc
     try:
         with OpenAI(base_url=config.base_url,api_key=config.api_key.get_secret_value(),
                     timeout=httpx.Timeout(120, read=MODEL_READ_TIMEOUT_SECONDS),max_retries=0) as client:
@@ -271,21 +281,20 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
                 for title,picture in pictures:
                     content.extend([{"type":"input_text","text":title},part(picture,True)])
                 raw=client.responses.create(model=config.model,**config.output_budget,store=False,input=[
-                    {"role":"developer","content":system},{"role":"user","content":content}],text={"format":type_to_text_format_param(schema)})
+                    {"role":"developer","content":system},{"role":"user","content":content}])
                 receipt.capture(raw)
                 if getattr(raw,"status",None)=="incomplete":
                     raise incomplete(getattr(raw.incomplete_details,"reason",None))
                 if not raw.output_text:
                     if any(getattr(part,"type",None)=="refusal" for item in getattr(raw,"output",[]) for part in getattr(item,"content",[]) or []):
                         raise incomplete("refusal")
-                    raise output_error("模型返回空结果","响应没有可解析的结构化内容。","请核对接口协议和结构化输出支持。",category="empty_output")
-                return schema.model_validate_json(raw.output_text,context=validation_context)
+                    raise output_error("模型返回空结果","响应没有可解析的内容。","请核对接口协议和模型输出。",category="empty_output")
+                return read_output(raw.output_text)
             content=[{"type":"text","text":query}]
             for title,picture in pictures:
                 content.extend([{"type":"text","text":title},part(picture,False)])
-            raw=structured_chat(client,config,schema,model=config.model,**config.output_budget,messages=[
-                {"role":"system","content":system+" Return JSON matching "+json.dumps(schema.model_json_schema())},
-                {"role":"user","content":content}])
+            messages=[{"role":"system","content":system},{"role":"user","content":content}]
+            raw=client.chat.completions.create(model=config.model,**config.output_budget,messages=messages)
             receipt.capture(raw)
             if not getattr(raw,"choices",None):
                 raise output_error("模型返回空结果","Chat Completions 响应缺少 choices。","请核对接口协议。",category="empty_output")
@@ -295,8 +304,8 @@ def _ask(config,instructions,context,pictures,schema,stage,receipt,video_urls):
             if getattr(choice.message,"refusal",None):
                 raise incomplete("refusal")
             if not getattr(choice.message,"content",None):
-                raise output_error("模型返回空结果","响应缺少 message.content。","请确认模型支持 JSON 输出。",category="empty_output")
-            return schema.model_validate_json(choice.message.content,context=validation_context)
+                raise output_error("模型返回空结果","响应缺少 message.content。","请检查模型是否返回文本。",category="empty_output")
+            return read_output(choice.message.content)
     except (OpenAIError,ValidationError,ValueError) as exc:
         failure=diagnostic(exc,config,stage,image_count)
         if isinstance(exc,ValidationError):
@@ -343,7 +352,7 @@ def probe_vision(config):
         answer=ask(config,"Read the three solid colors in the supplied image from left to right.",
                    {},[("视觉连接测试图",path)],ColorReading)
     if answer.colors!=order:
-        raise ServiceFailure("模型未正确识别测试图，请确认模型支持图片输入和结构化输出。")
+        raise ServiceFailure("模型未正确识别测试图，请确认模型支持图片输入并能返回识别文本。")
 
 
 def evidence_requires_review(agent, issue):

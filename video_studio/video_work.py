@@ -10,9 +10,12 @@ import logging
 from threading import RLock
 from time import sleep
 
+import httpx
+
 from . import native_av, segment_versions
 from .llm_usage import check_run_active
 from .render_services import MAX_VIDEO_CONCURRENCY, ServiceFailure
+from .store import NotFound
 
 
 @contextmanager
@@ -77,11 +80,102 @@ def bulk_includes(run,episode,job):
             and (not scope or scope==episode["id"]) and not job.get("done"))
 
 
+def segment_in_use(run, episode, job):
+    return (job.get("generation_phase") == "running" or bulk_includes(run, episode, job)
+            or any(req["episode"] == episode["id"] and req["start"] == job["start"]
+                   for req in [*requests(run), *run.get("segment_queue", [])]))
+
+
+DRAFT_JOB_FIELDS = ("prompt", "prompt_format", "real_time", "h3_preview_format", "h3_segment_draft")
+DRAFT_CLIP_FIELDS = ("source_reading", "confirmed_asset_ids", "performance_reading")
+
+
+def record_draft_edit(run, episode, jobs, clips=()):
+    revision = run.get("segment_draft_revision", 0) + 1
+    run["segment_draft_revision"] = episode["draft_revision"] = revision
+    for item in [*jobs, *clips]:
+        item["draft_revision"] = revision
+
+
+def merge_draft_edits(conn, run, edit_revision):
+    """Pull editor changes into the worker before it writes its next checkpoint."""
+    if not edit_revision or edit_revision <= run.get("segment_draft_revision", 0):
+        return
+    saved = json.loads(conn.execute("SELECT document FROM productions WHERE id=?", (run["id"],)).fetchone()[0])
+    saved_episodes = {ep["id"]: ep for ep in saved["episodes"]}
+    for episode in run["episodes"]:
+        latest = saved_episodes.get(episode["id"], {})
+        previous = episode.get("draft_revision", 0)
+        if latest.get("draft_revision", 0) <= previous:
+            continue
+        for field in ("lines", "prompt_edits", "prompt_timebases", "shot_reference_edits"):
+            if field in latest:
+                episode[field] = latest[field]
+            else:
+                episode.pop(field, None)
+        jobs = {native_av.prompt_slot(run["video_family"], job): job for job in latest.get("jobs", [])}
+        for job in episode.get("jobs", []):
+            draft = jobs.get(native_av.prompt_slot(run["video_family"], job), {})
+            if draft.get("draft_revision", 0) > previous:
+                job.update({field: draft[field] for field in (*DRAFT_JOB_FIELDS, "draft_revision") if field in draft})
+        for clip, draft in zip(episode.get("clips", []), latest.get("clips", [])):
+            if draft.get("draft_revision", 0) > previous:
+                clip.update({field: draft[field] for field in (*DRAFT_CLIP_FIELDS, "draft_revision") if field in draft})
+        episode["draft_revision"] = latest["draft_revision"]
+    run["segment_draft_revision"] = edit_revision
+    run["board"]["revision"] = max(run["board"]["revision"], saved["board"]["revision"])
+
+
 def resume_manual(run):
     for request in requests(run):
+        request["status"]="waiting"
+
+
+def finish_manual(run):
+    run.pop("segment_workers",None)
+    run.pop("segment_mode",None)
+    return_state=run.pop("segment_return_state","storyboard_review")
+    if run.pop("segment_changed",False):
+        segment_versions.finish_assembly_changes(run)
+    else:
+        run["state"]=return_state
+
+
+def cancel_manual_provider_tasks(manager,run):
+    failed=False
+    for request in requests(run):
+        if not request.get("started"):
+            continue
         _,_,job=segment_versions.locate(run,request["episode"],request["start"])
-        if request.get("status")!="uncertain" or not job.get("submitting"):
-            request["status"]="waiting"
+        if not (task:=job.get("task")):
+            continue
+        try:
+            with manager.store.connect() as conn:
+                profile=manager.video_profile_for(conn,run).for_video_task(request.get("profile"))
+                if profile.video_protocol()!="h3-comfyui":
+                    continue
+                keys=manager.video_keys_for(conn,run,profile)
+            if not keys.get(profile.video_service()):
+                raise ServiceFailure("自部署 H3 视频接口的密钥未配置。")
+            manager.video_services(profile,keys).cancel_h3_video(task)
+        except (ServiceFailure,NotFound):
+            failed=True
+            logging.warning("Stopping queued H3 task %s was not confirmed",task,exc_info=True)
+    return failed
+
+
+def abandon_manual(run,remote_stop_failed):
+    for request in requests(run):
+        if request.get("started"):
+            _,_,job=segment_versions.locate(run,request["episode"],request["start"])
+            for key in ("task","submitting","generation_phase","segment_error"):
+                job.pop(key,None)
+    run["segment_queue"]=[]
+    run.pop("segment_request",None)
+    finish_manual(run)
+    run["note"]=("已放弃本批生成。有任务未确认在服务器停止，请检查服务器队列。" if remote_stop_failed
+                 else "已中止本批生成。可选择模型后发起新任务。")
+    run["board"]["revision"]+=1
 
 
 class Checkpoints:
@@ -94,9 +188,12 @@ class Checkpoints:
         """Read new requests and the stop flag in the same transaction as the checkpoint."""
         with self.lock,self.manager.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row=conn.execute("SELECT json_extract(document,'$.segment_queue') FROM productions WHERE id=?",
+            row=conn.execute("""SELECT json_extract(document,'$.segment_queue'),
+                             json_extract(document,'$.segment_draft_revision') FROM productions WHERE id=?""",
                              (self.run["id"],)).fetchone()
             self.run["segment_queue"]=json.loads(row[0]) if row and row[0] else []
+            if row:
+                merge_draft_edits(conn,self.run,row[1])
             stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
                                        (self.run["id"],)).fetchone())
             result=change(stopping)
@@ -125,7 +222,7 @@ class VideoTake:
             self.original["jobs"][self.index].update(self.job)
             if self.request is None and self.job.get("generation_phase")=="running":
                 self.original["stage"]="visual"
-            for key in ("task","submitting","segment_error","rework"):
+            for key in ("task","submitting","segment_error","rework","h3_prompt_model"):
                 if key not in self.job:
                     self.original["jobs"][self.index].pop(key,None)
             library=segment_versions.history(self.run,self.episode,self.job)
@@ -144,6 +241,7 @@ class VideoTake:
         with video_slot(self.root,self.batch.manager.video_concurrency):
             try:
                 self.job["generation_phase"]="running"
+                self.job.pop("segment_error",None)
                 if self.request is not None:
                     active=self.run["segment_request"]
                     active["status"]="running"
@@ -157,6 +255,14 @@ class VideoTake:
                 self.save(self.run)
                 cues=native_av.dialogue_by_job(self.episode)[self.index]
                 native_av.render_job(self,self.run,self.episode,directory/self.episode["id"],self.job,self.index,cues,services)
+            except ServiceFailure as error:
+                self.job["segment_error"]=str(error)
+                raise
+            except httpx.HTTPError as error:
+                message=("查询视频结果超时，可以继续获取本段结果。" if isinstance(error,httpx.TimeoutException)
+                         else "获取本段视频时网络连接中断，可以继续获取本段结果。")
+                self.job["segment_error"]=message
+                raise ServiceFailure(message) from error
             finally:
                 self.job["generation_phase"]=None
                 self.save(self.run)
@@ -200,26 +306,25 @@ def prepare_seedance_scope(manager,run,directory,work,services):
 
 
 def render_scope(manager,run,directory,scope,services):
-    from .productions import ProductionStopped, UnknownSubmission
+    from .productions import ProductionStopped
 
     batch=Checkpoints(manager,run)
     work=[(ep,index) for ep in scope if ep["stage"] not in {"completed","review"}
           for index,job in enumerate(ep["jobs"]) if not job.get("done")]
     if not work:
         return
-    if any(ep["jobs"][i].get("submitting") for ep,i in work):
-        raise UnknownSubmission("请核对视频生成任务的受理状态")
     work.sort(key=lambda item:not bool(item[0]["jobs"][item[1]].get("task")))
     if services.profile.uses_seedance_asset_library():
         prepare_seedance_scope(manager,run,directory,work,services)
     def render(episode,index):
         VideoTake(batch,episode,index).render(directory,services)
     errors=[]
+    stop_scheduling=False
     with ThreadPoolExecutor(max_workers=MAX_VIDEO_CONCURRENCY) as pool:
         queue=iter(work)
         running=set()
         while True:
-            if not errors:
+            if not stop_scheduling:
                 limit=manager.video_concurrency()
                 while len(running)<limit:
                     item=next(queue,None)
@@ -234,15 +339,16 @@ def render_scope(manager,run,directory,scope,services):
                     future.result()
                 except Exception as error:
                     errors.append(error)
-    for kind in (UnknownSubmission,ProductionStopped):
-        if error:=next((e for e in errors if isinstance(e,kind)),None):
-            raise error
+                    if not isinstance(error,ServiceFailure):
+                        stop_scheduling=True
+    if error:=next((e for e in errors if isinstance(e,ProductionStopped)),None):
+        raise error
     if errors:
-        raise errors[0]
+        raise next((e for e in errors if not isinstance(e,ServiceFailure)),errors[0])
 
 
 def render_requests(manager,run,directory):
-    from .productions import ProductionStopped, UnknownSubmission
+    from .productions import ProductionStopped
 
     batch=Checkpoints(manager,run)
     active=requests(run)
@@ -290,9 +396,7 @@ def render_requests(manager,run,directory):
                 run["note"]=f"第 {ep['position']} 集第 {i+1} 段已生成，已选用新版本。"
                 active.remove(req)
                 return
-            if isinstance(error,UnknownSubmission) or job.get("submitting"):
-                req["status"]="uncertain"
-            elif isinstance(error,ProductionStopped):
+            if isinstance(error,ProductionStopped):
                 if req.get("started") and job.get("task"):
                     req["status"]="cancelled"
                 else:
@@ -315,27 +419,18 @@ def render_requests(manager,run,directory):
 
     def settle(stopping):
         if stopping:
-            run["segment_queue"].clear()
-            active[:]=[req for req in active if req.get("started") or req.get("status")=="uncertain"]
-        elif run["segment_queue"] or any(req.get("status","waiting")=="waiting" for req in active):
+            return False
+        if run["segment_queue"] or any(req.get("status","waiting")=="waiting" for req in active):
             return False
         statuses={r.get("status") for r in active}
-        if "uncertain" in statuses:
-            run.update(state="uncertain",note="有分段需要核对供应商是否受理。")
-        elif stopping or "cancelled" in statuses:
+        if "cancelled" in statuses:
             run.update(state="cancelled",note="已中止分段队列，已保存的进度可以继续。")
         elif "needs_services" in statuses:
             run.update(state="needs_services",missing=["video"],note="请补全视频生成接口。")
         elif "failed" in statuses:
             run["state"]="failed"
         else:
-            run.pop("segment_workers",None)
-            run.pop("segment_mode",None)
-            return_state=run.pop("segment_return_state","storyboard_review")
-            if run.pop("segment_changed",False):
-                segment_versions.finish_assembly_changes(run)
-            else:
-                run["state"]=return_state
+            finish_manual(run)
         return True
 
     running={}
@@ -348,6 +443,10 @@ def render_requests(manager,run,directory):
                     running[req["id"]]=(req,_enqueue(pool,render,req))
                 initial=False
             if not running:
+                if batch.commit(lambda stopping:stopping,persist=False):
+                    stop_failed=cancel_manual_provider_tasks(manager,run)
+                    batch.commit(lambda _:abandon_manual(run,stop_failed))
+                    return
                 if batch.commit(settle):
                     return
                 continue

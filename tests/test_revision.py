@@ -57,21 +57,23 @@ class RevisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid story fact"):
             build_proposal(self.market, self.request, decision)
 
-    def test_chat_adapter_uses_json_mode_and_actual_configuration(self):
+    def test_chat_adapter_uses_plain_text_and_actual_configuration(self):
+        attempts=[]
+
         def reply(request):
             self.assertEqual(request.url.path, "/v1/chat/completions")
             self.assertEqual(request.headers["Authorization"], "Bearer test-only")
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "studio-local")
-            self.assertEqual(payload["response_format"]["type"], "json_schema")
-            self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+            self.assertNotIn("response_format",payload)
+            self.assertIn("[fact_changes.1]",payload["messages"][0]["content"])
+            attempts.append(payload)
+            answer="Unrecognizable response." if len(attempts)==1 else "kind: wording\nexplanation: Same meaning.\nfact_changes: none"
             return httpx.Response(200, json={
                 "id": "test", "created": 0, "model": "studio-local", "object": "chat.completion",
                 "choices": [{
                     "index": 0, "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": json.dumps({
-                        "kind": "wording", "explanation": "Same meaning.", "fact_changes": [],
-                    })},
+                    "message": {"role": "assistant", "content": answer},
                 }],
             })
 
@@ -84,12 +86,14 @@ class RevisionTests(unittest.TestCase):
             http_client=httpx.Client(transport=httpx.MockTransport(reply)),
         ) as client:
             LLMAdapter(config, client).probe()
+        self.assertEqual(len(attempts),2)
+        self.assertIn("previous_text_issue",attempts[1]["messages"][1]["content"])
 
-    def test_responses_adapter_uses_schema_and_keyframe(self):
+    def test_responses_adapter_uses_plain_text_and_keyframe(self):
         def reply(request):
             self.assertEqual(request.url.path, "/v1/responses")
             payload = json.loads(request.content)
-            self.assertEqual(payload["text"]["format"]["type"], "json_schema")
+            self.assertNotIn("text",payload)
             self.assertFalse(payload["store"])
             self.assertEqual(payload["input"][1]["content"][1]["type"], "input_image")
             return httpx.Response(200, json={
@@ -98,9 +102,7 @@ class RevisionTests(unittest.TestCase):
                     "type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
                     "content": [{
                         "type": "output_text", "annotations": [],
-                        "text": json.dumps({
-                            "kind": "wording", "explanation": "Same meaning.", "fact_changes": [],
-                        }),
+                        "text": "kind: wording\nexplanation: Same meaning.\nfact_changes: none",
                     }],
                 }],
             })

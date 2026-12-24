@@ -3,13 +3,16 @@ import base64
 import hashlib
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from typing import Annotated, Literal
+from uuid import UUID
 
 import httpx
 from pydantic import AliasChoices, Field, SecretStr, StringConstraints, field_validator, model_validator
+from . import h3_comfyui
 from .domain import StrictModel
 from .media_usage import MediaKind, provider_usage, track
 from .video_models import MODELS, VIDEO_LIMITS, VideoFamily, VideoProtocol
@@ -19,6 +22,10 @@ class ServiceFailure(Exception):
     pass
 
 
+class SubmissionFailure(ServiceFailure):
+    """The provider submission ended without a usable result."""
+
+
 class Rejected(ServiceFailure):
     pass
 
@@ -26,7 +33,9 @@ class Rejected(ServiceFailure):
 class ImageRejected(Rejected):
     def __init__(self,diagnostic):
         self.diagnostic=diagnostic
-        super().__init__(f"{diagnostic['provider']} 生图请求被拒绝（HTTP {diagnostic['http_status']}）")
+        model=diagnostic.get("model")
+        label=f"{model} 生图" if model else "生图"
+        super().__init__(f"{label}请求被拒绝（HTTP {diagnostic['http_status']}）")
 
 
 class VideoRejected(Rejected):
@@ -83,7 +92,7 @@ class MediaProfile(StrictModel):
     storage_addressing_style: Literal["auto","virtual","path"] = "auto"
     storage_access_key_id: str = Field(default="",max_length=128)
     seedance_protocol: Literal["ark","openrouter"] | None = None
-    minimax_protocol: Literal["minimax","ark","openrouter"] = "minimax"
+    minimax_protocol: Literal["minimax","ark","openrouter","h3-comfyui"] = "minimax"
     wan_protocol: Literal["wan","ark","openrouter"] = "wan"
     seedance_fast_model: str = Field(default="",max_length=160)
     seedance_mini_model: str = Field(default="",max_length=160)
@@ -98,10 +107,11 @@ class MediaProfile(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def read_legacy_storage(cls,values):
-        if not isinstance(values,dict) or not ({"cos_base","cos_secret_id"}&values.keys()):
+    def read_legacy_settings(cls,values):
+        if not isinstance(values,dict) or not ({"cos_base","cos_secret_id","h3_motion_mode"}&values.keys()):
             return values
         values=values.copy()
+        values.pop("h3_motion_mode",None)
         if (access_key:=values.pop("cos_secret_id",None)) is not None:
             values.setdefault("storage_access_key_id",access_key)
         if (old_base:=values.pop("cos_base",None)) is None or "storage_base" in values:
@@ -174,6 +184,7 @@ class MediaProfile(StrictModel):
 
     def resolution_options(self):
         if self.video_family=="minimax-h3":
+            if self.video_protocol()=="h3-comfyui":return ("768p",)
             model=self.video_model().lower()
             if model in {"minimax-h3",""}:return ("768p","2k")
             if model in {"minimax-h3-lite","minimax-h3-highspeed","minimax-h3-max"}:return ("480p","768p")
@@ -186,6 +197,7 @@ class MediaProfile(StrictModel):
         family=run["video_family"]
         selection=run.get("video_configuration") or {}
         fields={**selection.get("settings",{}),"video_family":family}
+        fields.pop("h3_motion_mode",None)
         if selection and MODELS[family].connection=="video":
             fields.setdefault("seedance_protocol",None)
         profile=self.model_copy(update=fields)
@@ -205,6 +217,7 @@ class MediaProfile(StrictModel):
         if not snapshot:return self
         # Old submissions used the shared Ark credentials and endpoint.
         pinned=dict(snapshot)
+        pinned.pop("h3_motion_mode",None)
         if "ark_base" in pinned:pinned.setdefault("video_base","")
         if "video_base" in pinned:pinned.setdefault("seedance_protocol",None)
         saved=self.model_copy(update=pinned)
@@ -334,12 +347,13 @@ class MediaServices:
     def image(self,source,approved,prompt,size,dest):
         files=[path for path in (source,approved) if path is not None]
         profile=self.profile
+        model=profile.image_model()
         prompt=prompt.replace("@Shot","reference image 1").replace("@Assets",
             "reference image 2" if source is not None else "reference image 1")
         if profile.image_provider=="seedream":
             endpoint="/images/generations"
             output_size="2K"
-            payload={"model":profile.image_model(),"prompt":prompt,
+            payload={"model":model,"prompt":prompt,
                      "size":output_size,"response_format":"b64_json","stream":False,"watermark":False}
             if files:
                 payload["image"]=[uri(f) for f in files]
@@ -347,7 +361,7 @@ class MediaServices:
             base, service=profile.ark_base,"ark"
         else:
             output_size="1024x1024" if size[0]==size[1] else "1536x1024" if size[0]>size[1] else "1024x1536"
-            payload={"model":profile.image_model(),"prompt":prompt,"size":output_size}
+            payload={"model":model,"prompt":prompt,"size":output_size}
             if files:
                 endpoint="/images/edits"
                 args=dict(data=payload,files=[upload_image(f) for f in files])
@@ -356,7 +370,15 @@ class MediaServices:
                 args=dict(json=payload)
             base, service=profile.openai_base,"openai"
         with track(self.ledger,profile.cost_model("image"),variant=output_size) as call:
-            res=httpx.post(base+endpoint,headers=self.headers(service),timeout=480,**args)
+            headers=self.headers(service)
+            res=httpx.post(base+endpoint,headers=headers,timeout=480,**args)
+            if res.status_code==404 and endpoint=="/images/edits":
+                from .llm_usage import check_run_active
+
+                check_run_active()
+                endpoint="/images/generations"
+                payload={**payload,"image":[uri(path) for path in files]}
+                res=httpx.post(base+endpoint,headers=headers,timeout=480,json=payload)
             body=self.image_response(res,endpoint,files,output_size)
             results=body["data"]
             if call is not None:
@@ -484,12 +506,16 @@ class MediaServices:
         return VideoRejected(" · ".join(filter(None,parts)),dict(
             http_status=res.status_code,error_code=code or None,request_id=request_id or None,failure_detail=message))
 
-    def submit_video(self,prompt,references,duration,ratio):
+    def submit_video(self,prompt,references,duration,ratio,*,motion_guide=None,aligned_motion=False,audio="generate"):
         p=self.profile
         lo,hi,limit=VIDEO_LIMITS[p.video_family]
         if not lo<=duration<=hi or len(references)>limit:
             raise Rejected("分镜超出所选视频模型的时长或参考图数量")
         protocol=p.video_protocol()
+        if (motion_guide is not None or aligned_motion) and protocol!="h3-comfyui":
+            raise Rejected("原片深度引导需要使用自部署 H3")
+        if aligned_motion and motion_guide is None:
+            raise Rejected("缺少按帧对齐所需的原片引导")
         resolution=p.generation_resolution or p.resolution_options()[0]
         base=p.video_url()
         headers=self.headers(p.video_service())
@@ -498,13 +524,44 @@ class MediaServices:
             for ref in references
         ):
             raise Rejected("此中转站的参考图须使用 asset:// 素材或 HTTPS 公网地址")
-        urls=[ref if isinstance(ref,str) else uri(ref) for ref in references]
+        urls=[ref if isinstance(ref,str) else uri(ref) for ref in references] if protocol!="h3-comfyui" else []
         if protocol=="openrouter":
             endpoint=openrouter_video_endpoint(base)
             payload={"model":p.video_model(),"prompt":prompt,"generate_audio":True,"duration":duration,
                      "resolution":resolution.lower(),"aspect_ratio":ratio}
             if urls:
                 payload["input_references"]=[{"type":"image_url","image_url":{"url":url}} for url in urls]
+        elif protocol=="h3-comfyui":
+            if ratio not in h3_comfyui.SIZES or resolution!="768p":
+                raise Rejected("自部署 H3 仅支持 768P 横版 16:9 或竖版 9:16")
+            if not references or any(not isinstance(ref,Path) for ref in references):
+                raise Rejected("自部署 H3 需要 1–9 张本地静态参考图")
+            if not 1<=len(prompt.strip())<=95000:
+                raise Rejected("自部署 H3 提示词须为 1–95000 字符")
+            endpoint=base+"/prompt"
+            names=[]
+            for ref in references:
+                try:
+                    name,data=h3_comfyui.png_reference(ref)
+                except (OSError,subprocess.SubprocessError) as exc:
+                    raise Rejected("无法转换 H3 参考图为 PNG") from exc
+                upload=httpx.post(base+"/upload/image",headers=headers,
+                    files={"image":(name,data,"image/png")},data={"type":"input","overwrite":"true"},timeout=120)
+                uploaded=self.response(upload,"自部署 H3 上传参考图")
+                if uploaded.get("name")!=name or uploaded.get("subfolder"):
+                    raise Rejected("H3 参考图上传后文件名不匹配")
+                names.append(name)
+            guide=None
+            if motion_guide is not None:
+                with motion_guide.open("rb") as content:
+                    guide="ds-guide-"+hashlib.file_digest(content,"sha256").hexdigest()+".mp4"
+                    content.seek(0)
+                    upload=httpx.post(base+"/upload/image",headers=headers,files={"image":(guide,content,"video/mp4")},
+                                      data={"type":"input","overwrite":"true"},timeout=120)
+                uploaded=self.response(upload,"自部署 H3 上传原片引导视频")
+                if uploaded.get("name")!=guide or uploaded.get("subfolder"):
+                    raise Rejected("H3 原片引导视频上传后文件名不匹配")
+            payload=h3_comfyui.workflow(prompt,names,duration,ratio,guide=guide,aligned=aligned_motion,audio=audio)
         elif protocol=="wan":
             endpoint=base+"/services/aigc/video-generation/video-synthesis"
             headers["X-DashScope-Async"]="enable"
@@ -531,10 +588,24 @@ class MediaServices:
                     call["finish_reason"]=error.diagnostic["error_code"] or f"HTTP {res.status_code}"
                 raise error
             body=self.response(res,p.video_family)
-            task=body["output"]["task_id"] if protocol=="wan" else body["task_id" if protocol=="minimax" else "id"]
+            task=(body["prompt_id"] if protocol=="h3-comfyui" else body["output"]["task_id"] if protocol=="wan"
+                  else body["task_id" if protocol=="minimax" else "id"])
             if call is not None:
                 call.update(status="pending",task_id=str(task),request_id=body.get("request_id") or res.headers.get("x-request-id"))
             return task
+
+    def cancel_h3_video(self,task):
+        if self.profile.video_protocol()!="h3-comfyui":
+            return
+        try:
+            prompt_id=str(UUID(str(task)))
+            base=self.profile.video_url()
+            headers=self.headers(self.profile.video_service())
+            with httpx.Client(timeout=5) as client:
+                client.post(base+"/queue",headers=headers,json={"delete":[prompt_id]}).raise_for_status()
+                client.post(base+"/interrupt",headers=headers,json={"prompt_id":prompt_id}).raise_for_status()
+        except (httpx.HTTPError,ValueError) as exc:
+            raise ServiceFailure("自部署 H3 服务器未确认中止。请检查生成队列。") from exc
 
     def await_video(self,task):
         from .llm_usage import check_run_active
@@ -545,11 +616,13 @@ class MediaServices:
         if call and call["status"] in {"success","failed"}:
             call=None
         base=p.video_url()
-        if protocol=="openrouter":
+        if protocol=="h3-comfyui":
+            path=base+"/history/"
+        elif protocol=="openrouter":
             path=openrouter_video_endpoint(base)+"/"
         else:
             path=base+{"ark":"/contents/generations/tasks/","wan":"/tasks/","minimax":"/query/video_generation/"}[protocol]
-        url=path+quote(str(task),safe="")
+        url=h3_comfyui.history_path(base,task) if protocol=="h3-comfyui" else path+quote(str(task),safe="")
         deadline=time.monotonic()+10800
         with httpx.Client(timeout=45) as client:
             while time.monotonic()<deadline:
@@ -569,6 +642,9 @@ class MediaServices:
                     status=body["status"].lower()
                     video=next((item for field in ("mirror_urls","unsigned_urls")
                                 for item in (body.get(field) or []) if https_reference(item)),None)
+                elif protocol=="h3-comfyui":
+                    result,video=h3_comfyui.result(body,task,base)
+                    status=result["status"]
                 elif protocol=="wan":
                     result=body["output"]
                     status=result["task_status"].lower()
@@ -613,10 +689,13 @@ class MediaServices:
             self.ledger.finish_media(call["id"],dict(status="success",media_seconds=seconds,duration_source="output"))
 
     def download(self,url,path):
-        if not url.startswith("https://"):
-            raise ServiceFailure("供应商未返回 HTTPS 下载地址")
-        headers=None
         p=self.profile
+        headers=None
+        h3_download=p.video_protocol()=="h3-comfyui" and url.startswith(p.video_url()+"/view?")
+        if not h3_download and not url.startswith("https://"):
+            raise ServiceFailure("供应商未返回 HTTPS 下载地址")
+        if h3_download:
+            headers=self.headers(p.video_service())
         if p.video_protocol()=="openrouter":
             endpoint=urlsplit(openrouter_video_endpoint(p.video_url()))
             target=urlsplit(url)
@@ -625,8 +704,8 @@ class MediaServices:
                 headers=self.headers(p.video_service())
         tmp=path.with_suffix(".download")
         try:
-            with httpx.stream("GET",url,headers=headers,follow_redirects=True,timeout=180) as res:
-                if res.is_error:raise ServiceFailure(f"下载产物返回 HTTP {res.status_code}")
+            with httpx.stream("GET",url,headers=headers,follow_redirects=not h3_download,timeout=180) as res:
+                if not res.is_success:raise ServiceFailure(f"下载产物返回 HTTP {res.status_code}")
                 with tmp.open("wb") as output:
                     for block in res.iter_bytes():output.write(block)
             os.replace(tmp,path)

@@ -13,18 +13,69 @@ from botocore.exceptions import ClientError
 from openai import OpenAI
 from fastapi.testclient import TestClient
 
-from video_studio import director,episode_scan,visual_inventory
+from video_studio import director,episode_scan,source_shots,visual_inventory
 from video_studio.admin import create_app
 from video_studio.llm import LLMConfig
 from video_studio.media_usage import MediaPrice, input_output_cost, provider_usage
 from video_studio.projects import ProjectStore
 from video_studio.productions import Production
 from video_studio.render_services import MediaProfile, Rejected
-from video_studio.llm_usage import project_scope, run_scope
+from video_studio.llm_usage import Receipt, project_scope, run_scope
 from video_studio.model_errors import ModelFailure
 
 
+def plain_reply(data, path=""):
+    fields=[]
+    sections=[]
+    for key,value in data.items():
+        name=f"{path}.{key}" if path else key
+        if isinstance(value,dict):
+            sections.append(plain_reply(value,name))
+        elif isinstance(value,list) and value and isinstance(value[0],dict):
+            sections.extend(plain_reply(row,f"{name}.{index}") for index,row in enumerate(value,1))
+        elif isinstance(value,list):
+            fields.append(f"{key}: "+(" | ".join(map(str,value)) if value else "none"))
+        else:
+            fields.append(f"{key}: "+("unknown" if value is None else str(value)))
+    return "\n".join(([f"[{path}]"] if path else [])+fields+sections)
+
+
 class ModelUsageTest(TestCase):
+    def test_storyboard_uses_plain_text_for_both_model_protocols(self):
+        context=dict(description_language="English",
+                     shot_list=[dict(shot=4,seconds=[0,.25],possible_assets=[dict(number=1)])])
+        for protocol in ("chat_completions","responses"):
+            with self.subTest(protocol=protocol):
+                config=LLMConfig(protocol=protocol,base_url="https://example.test",model="test",api_key="test",version=1,
+                                 chat_output_format="json_object")
+                requests=[]
+
+                def reply(req):
+                    body=json.loads(req.content)
+                    requests.append(body)
+                    self.assertNotIn("response_format",body)
+                    self.assertNotIn("text",body)
+                    raw=("Shot 5\nOpening: The wrong shot." if len(requests)==1 else
+                         "Shot 4\nOpening: <Asset 1> sits at the counter.\n"
+                         "Asset 1: the customer shown in {reference}")
+                    if protocol=="responses":
+                        return httpx.Response(200,json=dict(id="test",object="response",status="completed",
+                            output=[dict(type="message",role="assistant",status="completed",id="m",
+                                         content=[dict(type="output_text",text=raw,annotations=[])])]))
+                    return httpx.Response(200,json=dict(id="test",object="chat.completion",created=1,model="test",
+                        choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=raw))]))
+
+                with patch("video_studio.director.OpenAI",side_effect=lambda **kw:
+                           OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
+                    result=director.ask(config,"Write plain text.",context,[],source_shots.SourceShots)
+                self.assertEqual(len(requests),2)
+                repaired=json.dumps(requests[1])
+                self.assertIn("previous_text_issue",repaired)
+                self.assertNotIn("previous_schema_validation",repaired)
+                self.assertEqual(result.shots[0].visible_assets,[1])
+                self.assertEqual(result.shots[0].subject_definitions[0].description,
+                                 "the customer shown in {reference}")
+
     def test_video_http_failure_records_status_code_and_request_id(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
@@ -637,8 +688,13 @@ class ModelUsageTest(TestCase):
                 body=json.loads(req.content)
                 self.assertEqual(body["max_tokens"],9123)
                 self.assertTrue(body["messages"][1]["content"][-1]["video_url"]["url"].startswith("data:video/mp4;base64,"))
+                self.assertEqual(body["messages"][1]["content"][-1]["video_url"]["fps"],2)
                 return httpx.Response(200,json=dict(id="abc",created=1,object="chat.completion",model=config.model,
-                    usage=dict(prompt_tokens=1000,completion_tokens=400,total_tokens=1400,prompt_tokens_details=dict(cached_tokens=250)),
+                    usage=dict(prompt_tokens=1000,completion_tokens=400,total_tokens=1400,input_tokens=0,output_tokens=0,
+                               prompt_tokens_details=dict(cached_tokens=250,text_tokens=700,image_tokens=300),
+                               input_tokens_details=dict(cached_tokens=0),
+                               completion_tokens_details=dict(reasoning_tokens=125),
+                               output_tokens_details=dict(reasoning_tokens=0)),
                     choices=[dict(index=0,finish_reason="length",message=dict(role="assistant",content="{"))]))
             token=run_scope.set("run-a")
             try:
@@ -653,9 +709,10 @@ class ModelUsageTest(TestCase):
                 body=json.loads(req.content)
                 self.assertEqual(body["max_output_tokens"],9123)
                 self.assertEqual(body["input"][1]["content"][-1]["type"],"input_video")
+                self.assertEqual(body["input"][1]["content"][-1]["fps"],2)
                 return httpx.Response(200,json=dict(id="b",object="response",status="completed",
                     output=[dict(type="message",role="assistant",status="completed",id="m",
-                        content=[dict(type="output_text",text='{"assets":[],"beats":[]}',annotations=[])])]))
+                        content=[dict(type="output_text",text="assets: none\nbeats: none",annotations=[])])]))
             with patch("video_studio.director.OpenAI",side_effect=lambda **kw:OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(responses)))):
                 director.ask(config,"",{},[("video",clip)],episode_scan.EpisodeScan)
             summary=client.get("/api/llm/usage").json()
@@ -668,9 +725,63 @@ class ModelUsageTest(TestCase):
             self.assertEqual(scoped["rows"][0]["output_rate"],8)
             self.assertEqual(scoped["rows"][0]["cached_input_rate"],.5)
             self.assertEqual(scoped["rows"][0]["cached_tokens"],250)
+            self.assertEqual(scoped["rows"][0]["reasoning_tokens"],125)
+            self.assertEqual(scoped["rows"][0]["input_text_tokens"],700)
+            self.assertEqual(scoped["rows"][0]["input_image_tokens"],300)
             self.assertNotIn("private-test",json.dumps(summary))
             self.assertNotIn("base64",json.dumps(summary))
             self.assertEqual(client.get("/api/llm/usage?page=2&size=1").json()["rows"][0]["status"],"failed")
+
+    def test_text_usage_prefers_nonzero_values_and_breaks_ties_by_protocol(self):
+        examples=[
+            ("chat_completions",dict(prompt_tokens=0,input_tokens=818,completion_tokens=195,output_tokens=250)),
+            ("responses",dict(input_tokens=818,prompt_tokens=900,output_tokens=0,completion_tokens=195)),
+        ]
+        for protocol,fields in examples:
+            with self.subTest(protocol=protocol):
+                config=LLMConfig(protocol=protocol,base_url="https://example.test",model="model",version=1,
+                                 api_key="test",input_rate=10,output_rate=50)
+                receipt=Receipt(config)
+                receipt.capture(SimpleNamespace(usage=SimpleNamespace(**fields)))
+                self.assertEqual(receipt.values["input_tokens"],818)
+                self.assertEqual(receipt.values["output_tokens"],195)
+                self.assertEqual(receipt.values["total_tokens"],1013)
+                self.assertAlmostEqual(receipt.values["cost"],.01793)
+
+    def test_total_only_text_usage_does_not_report_false_zero_cost(self):
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
+                TestClient(create_app(),base_url="http://localhost") as client:
+            client.put("/api/llm",json=dict(expected_version=0,model="gemini-test",base_url="https://example.test",
+                protocol="chat_completions",api_key="test",input_rate=10,cached_input_rate=5,output_rate=50)).raise_for_status()
+            config=Production(ProjectStore(Path(tmp))).model_config()
+            ledger=config._ledger
+            legacy=ledger.start(config,"历史字段误读")
+            ledger.finish(legacy,dict(status="success",input_tokens=0,output_tokens=0,total_tokens=1000,
+                                      cached_tokens=200,reasoning_tokens=100,cost=0))
+            free=ledger.start(config,"零用量")
+            ledger.finish(free,dict(status="success",input_tokens=0,output_tokens=0,total_tokens=0,cost=0))
+            with ledger.store.connect() as conn:
+                ledger.init(conn)
+
+            receipt=Receipt(config)
+            receipt.capture(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=0,completion_tokens=0,total_tokens=1001,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=201),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=101))))
+            latest=ledger.start(config,"仅返回总数")
+            ledger.finish(latest,dict(receipt.values,status="success"))
+
+            report=client.get("/api/costs",params=dict(kind="text")).raise_for_status().json()
+            rows={row["id"]:row for row in report["rows"]}
+            self.assertEqual(report["totals"]["priced"],1)
+            self.assertEqual(report["totals"]["tokens"],2001)
+            self.assertEqual(rows[free]["cost"],0)
+            for key,total,cached,reasoning in [(legacy,1000,200,100),(latest,1001,201,101)]:
+                row=rows[key]
+                self.assertIsNone(row["input_tokens"])
+                self.assertIsNone(row["output_tokens"])
+                self.assertIsNone(row["cost"])
+                self.assertEqual((row["total_tokens"],row["cached_tokens"],row["reasoning_tokens"]),
+                                 (total,cached,reasoning))
 
     def test_episode_scan_checkpoints_without_submitting_still_images(self):
         run=dict(id=str(uuid4()),country="MX",locale="es-MX",art_direction={},
@@ -685,7 +796,8 @@ class ModelUsageTest(TestCase):
                 self.assertNotIn("shots",ctx)
                 self.assertNotIn("shot",episode_scan.Beat.model_fields)
                 o=dict(kind="props",identity="new:ring",name="戒指",look="",look_name="",design="银戒",box=[0,0,1,1],evidence="戒面",uncertain=False)
-                return schema(assets=[o],beats=[dict(seconds=.5,staging="戴上戒指",visible=[dict(key="new:ring",box=[0,0,1,1])],doubt="")])
+                return schema(assets=[o],beats=[dict(seconds=.5,staging="戴上戒指",visible_character_count=0,
+                    visible=[dict(key="new:ring",box=[0,0,1,1])],doubt="")])
             self.fail("Video mode should not submit a still-image verification request")
         with TemporaryDirectory() as tmp,patch.object(visual_inventory,"prepare_frames"),patch.object(visual_inventory,"catalog_refs",return_value=[]):
             folder=Path(tmp)
@@ -720,10 +832,11 @@ class ModelUsageTest(TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}), \
                 TestClient(create_app(),base_url="http://localhost") as client:
             legacy=dict(expected_version=0,protocol="chat_completions",base_url="https://first.example/v1",
-                        model="doubao-seed",api_key="first-key",inventory_mode="video")
+                        model="doubao-seed",api_key="first-key",inventory_mode="video",h3_prompt_images=True)
             client.put("/api/llm",json=legacy).raise_for_status()
             registry=client.get("/api/llm/profiles").raise_for_status().json()
             first=registry["routing"]["default"]
+            self.assertNotIn("h3_prompt_images",registry["profiles"][0])
             fields=dict(expected_version=0,name="分镜专用",protocol="responses",base_url="https://second.example/v1",
                         model="story-model",api_key="second-key",max_output_tokens=16000,inventory_mode="frames")
             response=client.put("/api/llm/profiles",json=fields).raise_for_status()
@@ -744,6 +857,11 @@ class ModelUsageTest(TestCase):
             self.assertEqual(manager.model_config("assets").model,"doubao-seed")
             self.assertEqual(manager.model_config("storyboard").max_output_tokens,16000)
             self.assertEqual(manager.model_config("storyboard").api_key.get_secret_value(),"second-key")
+            self.assertNotIn("h3_storyboard",routing)
+            self.assertEqual(switch("h3_storyboard",first,routing).status_code,422)
+            self.assertNotIn("h3_prompt",routing)
+            self.assertEqual(switch("h3_prompt",first,routing).status_code,422)
+            self.assertEqual(manager.model_config("storyboard").model,"story-model")
 
             fields.update(profile_id=second,expected_version=1,api_key=None)
             with patch("video_studio.admin.probe_vision") as probe:
@@ -759,6 +877,14 @@ class ModelUsageTest(TestCase):
             switch("assets",None,routing).raise_for_status()
             self.assertEqual(manager.model_config("assets").model,"story-model")
 
+            with manager.store.connect() as conn:
+                conn.execute("ALTER TABLE studio_llm_routing ADD COLUMN h3_prompt_id TEXT REFERENCES studio_llm_profiles(id)")
+                conn.execute("UPDATE studio_llm_routing SET h3_prompt_id=? WHERE id=1",(first,))
+            reopened=Production(manager.store).settings()
+            with manager.store.connect() as conn:
+                self.assertIsNone(reopened.routing(conn)["h3_prompt_id"])
+            self.assertEqual(len(reopened.delete_profile(first)["profiles"]),1)
+
     def test_video_uses_timestamp_for_shot_and_keeps_whole_frame_without_crop(self):
         run=dict(id=str(uuid4()),agent=dict(assets=[]),episodes=[])
         ep=dict(id="ep",position=1,frames=90,clips=[dict(start=0,frames=45),dict(start=45,frames=45)])
@@ -768,8 +894,9 @@ class ModelUsageTest(TestCase):
         result=episode_scan.EpisodeScan.model_validate(dict(assets=[prop("new:letter"),
             prop("new:seal"),dict(prop("new:folder"),evidence_seconds=3.0),
             dict(prop("new:key"),evidence_seconds=3.25,uncertain=True)],beats=[
-            dict(seconds=.5,staging="递信",visible=[dict(key="new:letter",evidence_seconds=.5,box=[.2,.4,.2,.1])],doubt=""),
-            dict(seconds=2.5,staging="看信",visible=[dict(key="new:letter",box=[25,40,20,30]),
+            dict(seconds=.5,staging="递信",visible_character_count=0,
+                visible=[dict(key="new:letter",evidence_seconds=.5,box=[.2,.4,.2,.1])],doubt=""),
+            dict(seconds=2.5,staging="看信",visible_character_count=0,visible=[dict(key="new:letter",box=[25,40,20,30]),
                 dict(key="new:seal",box=None)],doubt="")]))
         self.assertNotIn("box",episode_scan.EpisodeAsset.model_json_schema()["properties"])
         with TemporaryDirectory() as tmp,patch.object(visual_inventory,"prepare_frames") as extract:
@@ -818,7 +945,7 @@ class ModelUsageTest(TestCase):
                 body=json.loads(request.content)
                 requests.append([part["video_url"]["url"] for part in body["messages"][1]["content"]
                                  if part["type"]=="video_url"])
-                output="{}" if len(requests)==1 else '{"assets":[],"beats":[]}'
+                output="assets: none" if len(requests)==1 else "assets: none\nbeats: none"
                 return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model="vision-test",
                     choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=output))]))
             with patch("boto3.client") as storage,patch("video_studio.director.OpenAI",side_effect=lambda **kw:
@@ -863,7 +990,7 @@ class ModelUsageTest(TestCase):
                 requests.append((body["model"], body["messages"][1]["content"][-1]["video_url"]["url"]))
                 return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model=body["model"],
                     choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",
-                                 content='{"assets":[],"beats":[]}'))]))
+                                 content="assets: none\nbeats: none"))]))
 
             with patch("boto3.client") as storage,patch("video_studio.director.OpenAI",side_effect=lambda **kw:
                 OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
@@ -919,7 +1046,7 @@ class ModelUsageTest(TestCase):
                 payload=json.loads(request.content)
                 sent.append(payload["messages"][1]["content"])
                 reply_asset=dict(asset,evidence_seconds=times.pop(0))
-                raw=json.dumps(dict(assets=[reply_asset],beats=[]))
+                raw=plain_reply(dict(assets=[reply_asset],beats=[]))
                 return httpx.Response(200,json=dict(id="test",object="chat.completion",created=1,model="test",
                     choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=raw))]))
             with patch("video_studio.director.OpenAI",side_effect=lambda **kw:
@@ -928,7 +1055,38 @@ class ModelUsageTest(TestCase):
             self.assertEqual(scan.assets[0].evidence_seconds,2)
             self.assertEqual(len(sent),3)
             self.assertTrue(all([piece["type"] for piece in request]==["text","text","video_url"] for request in sent))
-            self.assertTrue(all("出场秒数" in json.loads(parts[0]["text"])["previous_schema_validation"] for parts in sent[1:]))
+            self.assertTrue(all("出场秒数" in json.loads(parts[0]["text"])["previous_text_issue"] for parts in sent[1:]))
+
+    def test_video_retries_when_a_counted_participant_has_no_asset(self):
+        with TemporaryDirectory() as tmp:
+            video=Path(tmp)/"source.mp4"
+            video.write_bytes(b"fake-video")
+            config=LLMConfig(protocol="chat_completions",base_url="https://example.test",model="test",api_key="test",version=1)
+            actors=[dict(kind="characters",identity=f"new:{name}",look=f"new:{name}-look",look_name="便装",
+                         name=name,design="休闲服",evidence="0.5 秒出现",evidence_seconds=.5,uncertain=False)
+                    for name in ("顾客","店员")]
+            requests=[]
+
+            def reply(request):
+                payload=json.loads(request.content)
+                parts=payload["messages"][1]["content"]
+                requests.append((json.loads(parts[0]["text"]),parts[-1]["video_url"]))
+                assets=actors[:1] if len(requests)==1 else actors
+                visible=[dict(key=actor["look"]) for actor in assets]
+                result=dict(assets=assets,beats=[dict(seconds=.5,visible_character_count=2,visible=visible)])
+                return httpx.Response(200,json=dict(id="reply",object="chat.completion",created=1,model="test",
+                    choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=plain_reply(result)))]))
+
+            with patch("video_studio.director.OpenAI",side_effect=lambda **kw:
+                OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
+                scan=director.ask(config,episode_scan.PROMPT,{"duration_seconds":3},[("video",video)],episode_scan.EpisodeScan)
+
+            self.assertEqual(len(requests),2)
+            self.assertEqual(requests[0][1],requests[1][1])
+            self.assertEqual(requests[0][1]["fps"],2)
+            feedback=requests[1][0]["previous_text_issue"]
+            self.assertIn("0.5 秒画面记录了 2 位角色",feedback)
+            self.assertEqual([asset.name for asset in scan.assets],["顾客","店员"])
 
     def test_video_read_timeout_retries_once_with_the_same_request_and_storage_url(self):
         for repeated_timeout in (False,True):
@@ -945,7 +1103,7 @@ class ModelUsageTest(TestCase):
                     if len(sent)==1 or repeated_timeout:
                         raise httpx.ReadTimeout("video response timed out",request=request)
                     return httpx.Response(200,json=dict(id="reply",created=1,object="chat.completion",model="test",
-                        choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content='{"assets":[],"beats":[]}'))]))
+                        choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content="assets: none\nbeats: none"))]))
 
                 with patch("video_studio.llm_usage.sleep"),patch("video_studio.director.OpenAI",side_effect=lambda **kw:
                     OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
@@ -966,7 +1124,8 @@ class ModelUsageTest(TestCase):
         run["episodes"]=[ep]
         asset=dict(kind="props",identity="new:letter",name="信封",design="红章",evidence="女主持有",uncertain=False)
         result=episode_scan.EpisodeScan(assets=[asset],beats=[
-            dict(seconds=.5,end_seconds=3,visible=[dict(key="new:letter",evidence_seconds=1,box=[.2,.2,.3,.3])])])
+            dict(seconds=.5,end_seconds=3,visible_character_count=0,
+                visible=[dict(key="new:letter",evidence_seconds=1,box=[.2,.2,.3,.3])])])
         with TemporaryDirectory() as tmp,patch.object(visual_inventory,"prepare_frames") as extract:
             folder=Path(tmp)
             episode_scan.apply_episode(run,ep,1,3,result,folder)
@@ -989,7 +1148,7 @@ class ModelUsageTest(TestCase):
 
         def reply(request):
             sent.append(json.loads(request.content))
-            raw=json.dumps(dict(assets=[asset],beats=[]))
+            raw=plain_reply(dict(assets=[asset],beats=[]))
             return httpx.Response(200,json=dict(id="test",object="chat.completion",created=1,model="test",
                 choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=raw))]))
 
@@ -1017,7 +1176,7 @@ class ModelUsageTest(TestCase):
             self.assertEqual(len(sent),3)
             self.assertIn("出场秒数",failure.exception.diagnostic["detail"])
 
-    def test_schema_retries_are_bounded_and_record_each_request(self):
+    def test_plain_text_field_retries_are_bounded_and_record_each_request(self):
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATABASE_URL":""}):
             models=Production(ProjectStore(Path(tmp))).settings()
             from video_studio.llm import LLMEdit
@@ -1030,15 +1189,15 @@ class ModelUsageTest(TestCase):
             def reply(request):
                 content=json.loads(request.content)["messages"][1]["content"][0]["text"]
                 requests.append(json.loads(content))
-                answer='{"colors":["red","blue","green"]}' if succeed and len(requests)==3 else '{"colors":[]}'
+                answer="colors: red | blue | green" if succeed and len(requests)==3 else "colors: none"
                 return httpx.Response(200,json=dict(id=f"request-{len(requests)}",object="chat.completion",created=1,model="test",
                     choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content=answer))]))
 
             with patch("video_studio.director.OpenAI",side_effect=lambda **kw:
                        OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
                 director.ask(config,"read colors",{},[],director.ColorReading)
-                self.assertNotIn("previous_schema_validation",requests[0])
-                self.assertTrue(all("colors" in request["previous_schema_validation"] for request in requests[1:]))
+                self.assertNotIn("previous_text_issue",requests[0])
+                self.assertTrue(all("colors" in request["previous_text_issue"] for request in requests[1:]))
                 rows=models.ledger.report(1,10,None)["rows"]
                 self.assertEqual([row["status"] for row in rows],["success","failed","failed"])
                 self.assertEqual(rows[-1]["finish_reason"],"stop")
@@ -1078,7 +1237,7 @@ class ModelUsageTest(TestCase):
         local=dict(run,agent=inv)
         item=dict(kind="props",identity="new:ring",name="戒指",design="银色戒指",evidence="演员持有",uncertain=False)
         result=episode_scan.EpisodeScan(assets=[item,dict(item,identity="new:seal",name="印章")],beats=[
-            dict(seconds=4,staging="展示戒指",visible=[
+            dict(seconds=4,staging="展示戒指",visible_character_count=0,visible=[
                 dict(key="new:ring",box=dict(left=.2,top=.3,right=.5,bottom=.7))],doubt="")])
         with TemporaryDirectory() as tmp,patch.object(visual_inventory,"prepare_frames"):
             episode_scan.apply_episode(local,ep,0,1,result,Path(tmp))
@@ -1102,7 +1261,7 @@ class ModelUsageTest(TestCase):
                 if status!=200:
                     return httpx.Response(status,json=dict(error=dict(message="busy")))
                 return httpx.Response(200,json=dict(id="test",object="chat.completion",created=1,model="test",
-                    choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content='{"colors":["red","blue","green"]}'))]))
+                    choices=[dict(index=0,finish_reason="stop",message=dict(role="assistant",content="colors: red | blue | green"))]))
             with patch("video_studio.llm_usage.sleep") as backoff,patch("video_studio.director.OpenAI",side_effect=lambda **kw:
                     OpenAI(**kw,http_client=httpx.Client(transport=httpx.MockTransport(reply)))):
                 director.ask(config,"read colors",{},[],director.ColorReading)

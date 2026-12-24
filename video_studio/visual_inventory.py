@@ -76,8 +76,8 @@ def parse_evidence_box(value):
     return box if valid_box(box.rect()) else None
 
 
-BOX_INSTRUCTIONS = """For box, use an object with left, top, right and bottom as fractions of image width
-or height from 0 to 1. For example {"left":0.2,"top":0.3,"right":0.6,"bottom":0.9} covers a rectangle
+BOX_INSTRUCTIONS = """For box, use the fields left, top, right and bottom as fractions of image width
+or height from 0 to 1. For example, left 0.2, top 0.3, right 0.6 and bottom 0.9 cover a rectangle
 starting one fifth from the left. Require left < right and top < bottom. For a full-frame set the
 corners are 0, 0, 1, 1. If the asset cannot be localized reliably, set box to null."""
 

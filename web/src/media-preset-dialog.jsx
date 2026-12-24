@@ -5,7 +5,7 @@ import {MediaPriceDraft,emptyPriceRates,hasPriceRates,priceDraft,serializePrice}
 
 const kindLabels={image:'图片',video:'视频',speech:'ASR'};
 const imageProtocols=[{value:'seedream',label:'方舟兼容图片接口'},{value:'gpt-image',label:'OpenAI 兼容图片接口'}];
-const videoProtocols={wan:'百炼 Wan',minimax:'MiniMax',ark:'方舟兼容',openrouter:'OpenRouter 兼容视频'};
+const videoProtocols={wan:'百炼 Wan',minimax:'MiniMax','h3-comfyui':'自部署 H3（ComfyUI）',ark:'方舟兼容',openrouter:'OpenRouter 兼容视频'};
 const required=message=>[{required:true,whitespace:true,message}];
 
 export default function MediaPresetDialog({request,kind,preset,models,videoFamily,provider,onSaved,onClose}){
@@ -21,7 +21,7 @@ export default function MediaPresetDialog({request,kind,preset,models,videoFamil
   const settings=preset?.settings;
   const initialFamily=settings?.video_family||videoFamily;
   const draft=Form.useWatch(values=>({family:values.family,image_provider:values.image_provider,
-    model:values.model,base_url:values.base_url}),form);
+    model:values.model,base_url:values.base_url,video_protocol:values.video_protocol}),form);
   const video=models.find(model=>model.value===(draft?.family||initialFamily));
   const route=video?.connection;
   const initialProvider=settings?.image_provider||provider||'seedream';
@@ -38,7 +38,7 @@ export default function MediaPresetDialog({request,kind,preset,models,videoFamil
   const sameModel=preset&&(!draft||draft.model?.trim()===initial.model&&
     draft.base_url?.trim().replace(/\/+$/,'')===initial.base_url&&
     (kind!=='video'||draft.family===initialFamily)&&(kind!=='image'||draft.image_provider===initialProvider));
-  const protocols=route==='video'?['ark','openrouter']:route?[route,'ark','openrouter']:[];
+  const protocols=route==='video'?['ark','openrouter']:route?[route,'ark','openrouter',...(route==='minimax'?['h3-comfyui']:[])]:[];
   const title=(preset?'编辑':'新增')+kindLabels[kind]+'配置';
 
   useEffect(()=>{
@@ -102,7 +102,7 @@ export default function MediaPresetDialog({request,kind,preset,models,videoFamil
         {kind==='video'?<AutoComplete options={video?.suggestions.map(value=>({value}))}
           placeholder="选择或输入渠道提供的模型 ID"/>:<Input placeholder="输入渠道提供的模型 ID" maxLength={160}/>}
       </Form.Item>
-      <Form.Item name="api_key" label="API 密钥" rules={preset?.configured?[]:required('请输入 API 密钥')}>
+      <Form.Item name="api_key" label="API 密钥" rules={preset?.configured?[]:required('请输入 API 密钥')} extra={form.getFieldValue('video_protocol')==='h3-comfyui'?'通过 SSH 隧道直连时可填 tunnel。':undefined}>
         <Input.Password autoComplete="new-password" placeholder={preset?.configured?'同一接口留空可沿用已保存的密钥':undefined}/>
       </Form.Item>
     </fieldset>

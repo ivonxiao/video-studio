@@ -66,8 +66,9 @@ class ModelDiagnosticsTest(TestCase):
         def completion(finish, answer):
             return httpx.Response(200,json={'id':'chatcmpl-1','object':'chat.completion','created':1,'model':'model-test',
                 'choices':[{'index':0,'finish_reason':finish,'message':{'role':'assistant','content':answer}}]})
-        for reply,expected in [(completion('stop','{"colors":["red","source-private"]}'),'返回格式'),
-                               (completion('length','{'),'未完成输出'),(httpx.Response(200,json={}),'空结果')]:
+        for reply,expected in [(completion('stop','colors: red | source-private | green'),'字段不符合'),
+                               (completion('stop','Unrecognized answer.'),'文本缺少可用内容'),
+                               (completion('length','colors:'),'未完成输出'),(httpx.Response(200,json={}),'空结果')]:
             with self.subTest(expected=expected),self.sdk(reply),self.assertRaises(ModelFailure) as caught:
                 ask(config,'return colors',{},[],ColorReading)
             self.assertIn(expected,caught.exception.diagnostic['title'])

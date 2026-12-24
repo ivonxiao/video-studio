@@ -128,6 +128,7 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
   const request=run.segment_requests?.find(matches);
   const status=job.video_status;
   const canManage=run.can_manage_video_versions;
+  const canDeleteUnselected=run.can_delete_unselected_video_versions;
   const retry=request&&!active(run)&&['failed','needs_services'].includes(run.state);
   const allowed=run.storyboard_current&&job.prompt&&(canManage||run.video_generation_active)&&
     job.dialogue.every(c=>job.prompt.includes(c.text));
@@ -141,7 +142,10 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
     const url=generate?base:base+'/'+dialog.id+'/'+dialog.action;
     if(await act(url,{revision:dialog.revision},err=>setError(err.message))){
       if(generate)notice.info({content:`第 ${episode.position} 集第 ${episode.jobs.indexOf(job)+1} 段已加入生成队列`,duration:10});
-      if(remove&&preview===dialog.id)setPreview(null);
+      if(remove){
+        if(preview===dialog.id)setPreview(null);
+        notice.success({content:`已删除 V${number}`,duration:10});
+      }
       setDialog(null);
     }
   }
@@ -176,7 +180,8 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
       {versionOrigins[v.origin]&&<Tag>{versionOrigins[v.origin]}{v.rework_shot&&' · 镜头 '+v.rework_shot}</Tag>}
       {v.motion_guide&&<Tag>{guideLabel(v.motion_guide)}</Tag>}
       {selected===v.id?<Tag color="green">已选用</Tag>:<Button disabled={busy||!canManage} onClick={()=>confirm('use',v.id)}>选用</Button>}
-      <Button type="link" danger disabled={busy||!canManage} onClick={()=>confirm('delete',v.id)}>删除 V{v.number}</Button>
+      <Button type="link" danger disabled={busy||!(canManage||(canDeleteUnselected&&v.id!==selected))}
+        onClick={()=>confirm('delete',v.id)}>删除 V{v.number}</Button>
     </Space></div>)}
     <Modal open={!!dialog} title={generate?'生成这个分段的视频？':remove?'删除分段视频 V'+number+'？':'选用 V'+number+'？'}
       okText={generate?(busy?'正在提交…':'生成本段'):remove?'删除版本':'选用版本'}

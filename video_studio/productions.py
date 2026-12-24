@@ -1044,6 +1044,7 @@ class Production:
 
     @staticmethod
     def write(conn, run):
+        segment_versions.prune_removed_versions(run)
         conn.execute("UPDATE productions SET state=?, document=? WHERE id=?",
                      (run["state"], json.dumps(run), run["id"]))
 
@@ -1051,18 +1052,13 @@ class Production:
         finished=run.pop("_finished_redraw",False)
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row=conn.execute("""SELECT json_extract(document,'$.segment_queue'),
-                             json_extract(document,'$.segment_draft_revision') FROM productions WHERE id=?""",
-                             (run["id"],)).fetchone()
-            queue=json.loads(row[0]) if row and row[0] else []
-            if row:
-                video_work.merge_draft_edits(conn,run,row[1])
+            video_work.refresh_shared_state(conn,run)
+            queue=run["segment_queue"]
             stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(run["id"],)).fetchone())
             if stopping and run["state"]=="cancelled":
                 queue.clear()
             if queue and run["state"] in {"storyboard_review","review","final_review","completed"}:
                 run.update(segment_mode=True,segment_return_state=run["state"],state="queued",note="正在处理已排队的分段")
-            run["segment_queue"]=queue
             if finished or run.get("image_redraw") or run.get("asset_image_batch"):
                 # UI requests can append while the worker is waiting for the image provider.
                 row=conn.execute("SELECT json_extract(document,'$.redraw_queue') FROM productions WHERE id=?",
@@ -1708,8 +1704,9 @@ class Production:
         result["redraw_waiting_ids"]=run.get("redraw_waiting_ids",[])
         result["dialogue_plan_pending"]=bool(run.get("dialogue_plan_pending"))
         segment_fields=("episode","start","id")
-        result["video_generation_active"]=run["state"] in {"running","queued"} and (
-            video_work.manual(run) or video_work.bulk(run))
+        result["video_generation_active"]=video_work.generation_active(run)
+        result["can_delete_unselected_video_versions"]=(run.get("pipeline")=="native_av" and not stop_requested
+                                                        and result["video_generation_active"])
         result["video_preparing_references"]=run.get("video_preparing_references") if result["video_generation_active"] else None
         result["segment_mode"]=video_work.manual(run)
         result["segment_requests"]=[{**{k:req[k] for k in segment_fields},"status":req.get("status","waiting")}

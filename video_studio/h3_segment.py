@@ -43,24 +43,30 @@ For shots with required interior time landmarks, include at least that many dist
 times in the shot's prose. For a static shot, use the interior times to describe its sustained hold.
 Write these as part of the existing shot, for example "By 00:05.250, the curtain is halfway open.
 From 00:06.000 to 00:07.250 it continues to drift left." Use MM:SS.mmm. Keep cut headings unchanged.
-Establish the camera and relevant subjects on specific sides of visible doors, fences and walls when the
-frames establish those sides. During motion near a boundary, anchor the starting place, visible path, and
-ending place to the correct side. A frame edge is part of the image and does not imply a doorway or a
+Establish the camera and relevant subjects on specific sides of visible boundaries, such as doors,
+fences and walls, when those sides are relevant and supported by the frames. During motion near a
+boundary, anchor the starting place, visible path, and ending place to the correct side. If a boundary
+constrains movement or separates subjects, describe its relevant observed state and whether the
+subject stops before it or crosses it. Keep boundary states and sides consistent across cuts unless
+the source shows a change. A frame edge is part of the image and does not imply a doorway or a
 physical crossing. Keep the source camera side and angle even if a location reference has another view.
 Describe camera motion naturally within the shot, with its visible type, direction, and any meaningful
 change in framing or speed. Distinguish motion of the camera from movement of the subject.
-Keep all scripted dialogue verbatim inside the supplied <d> tags in the assigned time windows.
+Use the supplied dialogue start and end times on the output timeline. Put both times immediately
+before the speaker and the verbatim <d> tag in the same sentence, using “From START to END”.
+Write each scripted utterance once. If the line continues over a cut, keep the full time window with
+its single tag and describe the continuation in the next shot without repeating the line.
 For each line with speaker_references, define the speaker's Subject using one of those approved
 Pictures as its first Picture source. For a contact sheet, write "<Picture N>, tile M" with the
 supplied numbers. Introduce that line with "<Subject N> says " immediately before its <d> tag,
-using the Subject defined for that speaker. In each dialogue interval, explicitly state that every
-visible non-speaker's lips stay still in their resting position throughout the line. Name each visible
-listener by Subject and say their lips stay closed and still when the source shows a closed mouth.
-Do not cue any non-speaker to open, close, purse or move their lips during the line. Describe listener
-reactions through source-observed changes in gaze, eyebrows, head or body while their lips stay still.
-If the speaker's mouth is off-screen or obscured, state where the voice is heard from, keep the mouth
-out of view, and explicitly keep the visible listeners' lips still. Preserve the shot framing and keep
-any separate mouth action, such as blowing out smoke, at its own observed time outside the line.
+using the Subject defined for that speaker. Each line's voice and speech articulation belong only to
+its assigned speaker during that line. Other people keep their natural expressions and do not mouth
+or echo the words. Describe a visible listener's reaction through gaze, a pause, or head and body
+movement when supported by the source. Leave ordinary mouth posture out of the prose, including
+lip poses while listening and incidental mouth movements before or after speaking.
+If the speaker's mouth is off-screen or obscured, state where the voice is heard from and keep the
+mouth out of view. Preserve a separate mouth action only when the frames clearly show an independent
+event with a distinct effect, such as exhaling visible smoke, at its observed time.
 Leave out source subtitles and overlays. Preserve visible in-world text when it matters.
 Omit ambient sound, sound effects, and music throughout the prompt. Write spoken dialogue only
 inside the supplied <d> tags in the relevant shots. Keep overall_soundscape set to N/A even when
@@ -157,6 +163,20 @@ class H3SegmentPrompt:
             raise ModelTextError("Define each subject before using its label. Missing: "+", ".join(sorted(missing)))
         detail=DETAIL.search(text)
         visual=text[detail.end():].partition("\noverall_soundscape:")[0]
+        dialogue=context.get("dialogue",[])
+        dialogue_times={cue[key] for cue in dialogue for key in ("start","end") if key in cue}
+        if "dialogue" in context:
+            quotes=video_prompt.spoken_quotes(text,h3=True)
+            if [match[0] for match in quotes]!=[cue["tag"] for cue in dialogue]:
+                raise ModelTextError("Copy the supplied <d> dialogue tags exactly once and in order.")
+            validate_dialogue_speakers(text,dialogue,strict=True)
+            for n,(cue,quote) in enumerate(zip(dialogue,quotes),1):
+                start,end=cue.get("start"),cue.get("end")
+                if start is None or end is None:
+                    continue
+                prefix=text[text.rfind("\n",0,quote.start())+1:quote.start()]
+                if CLOCK.findall(prefix)[-2:]!=[start,end]:
+                    raise ModelTextError(f"Put 'From {start} to {end}' before the speaker and <d> tag for dialogue line {n}.")
         headings=list(SHOT.finditer(visual))
         shots=[(int(match[1]),match[2] or "") for match in headings]
         if "shots" in context:
@@ -168,9 +188,9 @@ class H3SegmentPrompt:
                 if minimum:=window.get("required_interior_times",0):
                     prose=video_prompt._DIALOGUE.sub("",visual[heading.end():end])
                     clocks=set(CLOCK.findall(prose))
-                    if any(not window["time"]<=clock<=window["end"] for clock in clocks):
+                    if any(not window["time"]<=clock<=window["end"] for clock in clocks-dialogue_times):
                         raise ModelTextError(f"Keep [Shot {n}] timing landmarks within {window['time']}–{window['end']}.")
-                    interior=clocks-{window["time"],window["end"]}
+                    interior={clock for clock in clocks if window["time"]<clock<window["end"]}
                     if len(interior)<minimum:
                         raise ModelTextError(f"Use at least {minimum} distinct interior source times in [Shot {n}] to describe its pacing.")
         elif not shots or [number for number,_ in shots]!=list(range(1,len(shots)+1)):
@@ -179,11 +199,6 @@ class H3SegmentPrompt:
         used=set(re.findall(r"<Picture[^<>\n]*>",text))
         if extra:=used-available:
             raise ModelTextError("Use only the supplied Picture labels. Unknown: "+", ".join(sorted(extra)))
-        if "dialogue" in context:
-            actual=[match[0] for match in video_prompt.spoken_quotes(text,h3=True)]
-            if actual!=[cue["tag"] for cue in context["dialogue"]]:
-                raise ModelTextError("Copy the supplied <d> dialogue tags exactly once and in order.")
-            validate_dialogue_speakers(text,context["dialogue"],strict=True)
         return cls(text)
 
 
@@ -244,7 +259,9 @@ def write_prompt(config,ask,source,context,reference_files,at,sample_fps):
         if duration>=4 and len(evidence)>=4:
             minimum=3 if duration>=6 else 2
         shots.append(dict(shot,sampled_timecodes=evidence,required_interior_times=minimum))
-    context=dict(context,shots=shots)
+    context=dict(context,shots=shots,dialogue=[
+        dict(cue,start=timecode(cue["start"]),end=timecode(cue["end"])) for cue in context.get("dialogue",[])
+    ])
     with TemporaryDirectory() as temp:
         pictures=[(f"{ref['label']} approved reference",image)
                   for ref,image in zip(context["references"],reference_files,strict=True)]

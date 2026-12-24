@@ -74,6 +74,10 @@ def bulk(run):
             and not any(run.get(key) for key in ("image_redraw","evidence_reparse","dialogue_plan_pending","character_names_pending")))
 
 
+def generation_active(run):
+    return run["state"] in {"queued","running"} and (manual(run) or bulk(run))
+
+
 def bulk_includes(run,episode,job):
     scope=run.get("video_episode_id")
     return (run["state"] in {"queued","running"} and bulk(run)
@@ -124,6 +128,21 @@ def merge_draft_edits(conn, run, edit_revision):
         episode["draft_revision"] = latest["draft_revision"]
     run["segment_draft_revision"] = edit_revision
     run["board"]["revision"] = max(run["board"]["revision"], saved["board"]["revision"])
+
+
+def refresh_shared_state(conn,run):
+    """Keep requests, edits and video deletions made while the worker was rendering."""
+    row=conn.execute("""SELECT json_extract(document,'$.segment_queue'),
+                        json_extract(document,'$.segment_draft_revision'),
+                        json_extract(document,'$.removed_video_versions'),
+                        json_extract(document,'$.board.revision') FROM productions WHERE id=?""",
+                     (run["id"],)).fetchone()
+    run["segment_queue"]=json.loads(row[0]) if row and row[0] else []
+    if row:
+        merge_draft_edits(conn,run,row[1])
+        if row[2] and (removed:=json.loads(row[2]))!=run.get("removed_video_versions"):
+            run["removed_video_versions"]=removed
+            run["board"]["revision"]=max(run["board"]["revision"],row[3])
 
 
 def resume_manual(run):
@@ -188,12 +207,7 @@ class Checkpoints:
         """Read new requests and the stop flag in the same transaction as the checkpoint."""
         with self.lock,self.manager.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row=conn.execute("""SELECT json_extract(document,'$.segment_queue'),
-                             json_extract(document,'$.segment_draft_revision') FROM productions WHERE id=?""",
-                             (self.run["id"],)).fetchone()
-            self.run["segment_queue"]=json.loads(row[0]) if row and row[0] else []
-            if row:
-                merge_draft_edits(conn,self.run,row[1])
+            refresh_shared_state(conn,self.run)
             stopping=bool(conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
                                        (self.run["id"],)).fetchone())
             result=change(stopping)

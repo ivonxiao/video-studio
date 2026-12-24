@@ -1145,6 +1145,27 @@ class ProductionTest(unittest.TestCase):
         with self.assertRaisesRegex(ModelTextError,"within 00:02.000"):
             h3_segment.H3SegmentPrompt.parse_model_text(prompt.replace("00:08.500","00:10.500"),context)
 
+    def test_h3_dialogue_uses_the_planned_output_window_even_across_a_cut(self):
+        from video_studio import h3_segment
+        from video_studio.model_text import ModelTextError
+
+        tag="<d>[English] Wait for me.</d>"
+        context=dict(references=[dict(label="<Picture 1>")],shots=[
+            dict(time="00:00.000",end="00:06.000",required_interior_times=2),
+            dict(time="00:06.000",end="00:10.000",required_interior_times=0),
+        ],dialogue=[dict(speaker="Alex",start="00:05.200",end="00:06.400",tag=tag,
+                         speaker_references=[dict(label="<Picture 1>")])])
+        prompt=("subject_definitions:\n<Subject 1> is the visitor in <Picture 1>.\n"
+                "detailed_description:\n[Shot 1] The visitor reaches the door by 00:04.200. "
+                f"From 00:05.200 to 00:06.400, <Subject 1> says {tag}\n"
+                "[Shot 2] At 00:06.000, their voice continues over a view of the hallway.\n"
+                "overall_soundscape: N/A\nnon_diegetic_music: N/A")
+        self.assertEqual(h3_segment.H3SegmentPrompt.parse_model_text(prompt,context).text,prompt)
+        for prefix in ("","From 00:05.200 to 00:06.300, "):
+            with self.assertRaisesRegex(ModelTextError,"From 00:05.200 to 00:06.400"):
+                h3_segment.H3SegmentPrompt.parse_model_text(
+                    prompt.replace("From 00:05.200 to 00:06.400, ",prefix),context)
+
     def test_h3_subject_definitions_use_only_model_text_from_the_bound_time_range(self):
         images={
             "clerk":dict(kind="characters",name="Store clerk"),
@@ -3153,6 +3174,58 @@ class ProductionTest(unittest.TestCase):
                 self.assertEqual((result["state"],result["board"]["revision"]),("cancelled",6))
                 self.assertTrue(segment_versions.file_for(folder,first).exists())
                 self.assertFalse(segment_versions.file_for(folder,third).exists())
+
+    def test_can_delete_unselected_video_version_during_render(self):
+        from copy import deepcopy
+        from video_studio import segment_versions
+
+        pid,rid,eid,old,selected,new=(str(uuid4()) for _ in range(6))
+        job=dict(start=0,frames=96,duration=4,shots=[0],asset_ids=[],task="active-task",generation_phase="running")
+        episode=dict(id=eid,position=1,stage="visual",audio=False,clips=[dict(start=0,frames=96)],jobs=[job])
+        request=dict(episode=eid,start=0,id=new,status="running")
+        run=dict(id=rid,project_id=pid,state="running",pipeline="native_av",country="US",locale="en-US",
+                 video_family="minimax-h3",board=dict(revision=4,images={},released=True),
+                 segment_mode=True,segment_workers=[request],episodes=[episode])
+        segment_versions.history(run,episode,job).update(
+            items=[dict(id=old,number=1),dict(id=selected,number=2)],selected=selected,last_number=2)
+        base=f"/api/projects/{pid}/productions/{rid}/episodes/{eid}/jobs/0/versions"
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):
+            with TestClient(create_app(),base_url="http://localhost") as client:
+                manager=Production(ProjectStore(Path(tmp)))
+                self.bind_test_video(manager,run)
+                with manager.store.connect() as conn:
+                    conn.execute("INSERT INTO projects(id,title) VALUES (?,?)",(pid,"短剧"))
+                    conn.execute("INSERT INTO productions VALUES (?,?,?,?,?)",(rid,pid,"test",run["state"],json.dumps(run)))
+                folder=manager.root/rid/eid
+                folder.mkdir(parents=True)
+                for version in (old,selected):
+                    segment_versions.file_for(folder,version).write_bytes(b"archived video")
+                (folder/"native-0.mp4").write_bytes(b"new video")
+                batch=video_work.Checkpoints(manager,run)
+                worker=video_work.VideoTake(batch,episode,0,request)
+                stale_run=deepcopy(run)
+
+                for version,action in ((selected,"delete"),(old,"use")):
+                    self.assertEqual(client.post(f"{base}/{version}/{action}",json=dict(revision=4)).status_code,409)
+                result=client.post(f"{base}/{old}/delete",json=dict(revision=4)).raise_for_status().json()
+                self.assertTrue(result["can_delete_unselected_video_versions"])
+                self.assertEqual(result["episodes"][0]["jobs"][0]["versions"]["selected"],selected)
+                self.assertFalse(segment_versions.file_for(folder,old).exists())
+                self.assertTrue(segment_versions.file_for(folder,selected).exists())
+
+                manager.save(stale_run)
+                stale_episode=stale_run["episodes"][0]
+                library=segment_versions.history(stale_run,stale_episode,stale_episode["jobs"][0])
+                self.assertEqual([take["id"] for take in library["items"]],[selected])
+                segment_versions.archive(worker.run,worker.episode,worker.job,folder,0,new)
+                worker.save(worker.run)
+                self.assertEqual(run["board"]["revision"],5)
+                library=segment_versions.history(run,episode,job)
+                self.assertEqual([take["id"] for take in library["items"]],[selected,new])
+                self.assertEqual((library["selected"],library["last_number"]),(new,3))
+                self.assertEqual(job["task"],"active-task")
+                client.get(f"{base}/{new}/file").raise_for_status()
+                self.assertEqual(client.get(f"{base}/{old}/file").status_code,404)
 
     def test_duration_warning_does_not_block_any_video_generation_scope(self):
         with TemporaryDirectory() as tmp,patch.dict(os.environ,{"STUDIO_DATA_DIR":tmp,"STUDIO_DATABASE_URL":""}):

@@ -98,6 +98,16 @@ def can_manage_versions(run):
     return bool(run.get("pipeline")=="native_av" and idle and not video_work.manual(run))
 
 
+def prune_removed_versions(run):
+    removed=set(run.get("removed_video_versions",[]))
+    if not removed:
+        return
+    # A finishing take can still hold a copy of the library from before the deletion.
+    for ep in run["episodes"]:
+        for library in ep.get("segment_versions",{}).values():
+            library["items"]=[take for take in library["items"] if take["id"] not in removed]
+
+
 def selected_export(run,episode_id):
     ep=next((item for item in run["episodes"] if item["id"]==str(episode_id)),None)
     if ep is None or run.get("pipeline")!="native_av":
@@ -230,26 +240,34 @@ def mount(router,path,manager,store):
 
     @router.post(base+"/{version}/{action}")
     def change(project_id:UUID,run_id:UUID,episode_id:UUID,start:int,version:UUID,action:str,body:VersionEdit):
+        from . import video_work
+
         if action not in {"use","delete"}:raise HTTPException(404,"未知操作")
+        version_id=str(version)
         with store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run=manager.read(conn,str(run_id),str(project_id))
-            ep,i,job=locate(run,episode_id,start)
-            stopping=conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(str(run_id),)).fetchone()
-            storyboard.require(can_manage_versions(run) and not stopping,"请等当前制作任务结束后再管理视频版本")
-            storyboard.require(run["board"]["revision"]==body.revision,"分镜已更新，请刷新后重试")
+            ep,_,job=locate(run,episode_id,start)
             library=history(run,ep,job)
-            target=next((v for v in library["items"] if v["id"]==str(version)),None)
+            selected=library["selected"]
+            deleting_during_generation=(action=="delete" and version_id!=selected
+                                        and run.get("pipeline")=="native_av" and video_work.generation_active(run))
+            stopping=conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",(str(run_id),)).fetchone()
+            storyboard.require(not stopping and (can_manage_versions(run) or deleting_during_generation),
+                               "请等当前制作任务结束后再管理视频版本")
+            storyboard.require(run["board"]["revision"]==body.revision,"分镜已更新，请刷新后重试")
+            target=next((v for v in library["items"] if v["id"]==version_id),None)
             if target is None:raise HTTPException(404,"找不到该版本")
             folder=manager.root/str(run_id)/ep["id"]
-            selected=library["selected"]
             if action=="delete":
                 library["items"].remove(target)
-                if selected==str(version):
+                if deleting_during_generation:
+                    run.setdefault("removed_video_versions",[]).append(version_id)
+                if selected==version_id:
                     selected=library["items"][-1]["id"] if library["items"] else None
             else:
-                if not file_for(folder,str(version)).is_file():raise HTTPException(404,"版本文件缺失")
-                selected=str(version)
+                if not file_for(folder,version_id).is_file():raise HTTPException(404,"版本文件缺失")
+                selected=version_id
             if selected!=library["selected"]:
                 storyboard.require(not job.get("task") or job.get("done"),
                                    "本段还有待恢复的生成结果，可以先管理未选用的旧版本")
@@ -259,5 +277,5 @@ def mount(router,path,manager,store):
                 mark_for_assembly(run,ep,job,transition=run["state"]!="cancelled")
             run["board"]["revision"]+=1
             manager.write(conn,run)
-        if action=="delete":file_for(folder,str(version)).unlink(missing_ok=True)
+        if action=="delete":file_for(folder,version_id).unlink(missing_ok=True)
         return manager.public(run)

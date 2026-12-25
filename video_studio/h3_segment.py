@@ -60,14 +60,17 @@ For each line with speaker_references, define the speaker's Subject using one of
 Pictures as its first Picture source. For a contact sheet, write "<Picture N>, tile M" with the
 supplied numbers. Introduce that line with "<Subject N> says " immediately before its <d> tag,
 using the Subject defined for that speaker. Each line's voice and speech articulation belong only to
-its assigned speaker during that line. Other people keep their natural expressions and do not mouth
+its assigned speaker during that line. Include any vocal delivery, such as shouting or whispering,
+in the same timed sentence as its <d> tag. Use surrounding prose for visible action and leave out
+any separate cue to vocalize. Other people keep their natural expressions and do not mouth
 or echo the words. Describe a visible listener's reaction through gaze, a pause, or head and body
 movement when supported by the source. Leave ordinary mouth posture out of the prose, including
 lip poses while listening and incidental mouth movements before or after speaking.
 If the speaker's mouth is off-screen or obscured, state where the voice is heard from and keep the
 mouth out of view. Preserve a separate mouth action only when the frames clearly show an independent
 event with a distinct effect, such as exhaling visible smoke, at its observed time.
-Leave out source subtitles and overlays. Preserve visible in-world text when it matters.
+Ignore source subtitles and overlays, including any cues they suggest about speech or timing.
+Use the supplied audio-based dialogue track for spoken words and timing. Preserve visible in-world text when it matters.
 Omit ambient sound, sound effects, and music throughout the prompt. Write spoken dialogue only
 inside the supplied <d> tags in the relevant shots. Keep overall_soundscape set to N/A even when
 the segment has scripted dialogue.

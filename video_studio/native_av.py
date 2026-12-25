@@ -11,7 +11,7 @@ from .brand_design import BRAND_RULE, brand_guide
 from .source_shots import SOURCE_ASSET_REFERENCE, english_description, reconcile_cast, section_ranges, timeline
 from .domain import StrictModel
 from .llm_usage import check_run_active
-from . import render_media as media, storyboard, currency, video_prompt, character_names, asset_merge, wearable_continuity, speech_fit, dialogue_timing, h3_segment
+from . import render_media as media, storyboard, currency, video_prompt, character_names, asset_merge, wearable_continuity, speech_fit, dialogue_timing, h3_comfyui, h3_segment
 from .model_text import ModelTextError
 from .render_services import Rejected, ServiceFailure, VIDEO_LIMITS
 
@@ -81,25 +81,6 @@ class LocalizedNameDialogue(StrictModel):
     lines: list[LocalizedNameLine]
 
 
-def subtitles(source):
-    streams=media.probe(source,"-select_streams","s","-show_streams")["streams"]
-    track=next((s for s in streams if s["codec_name"] in {"subrip","ass","ssa","mov_text","webvtt","text"}),None)
-    if not track:return None
-    raw=subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(source),"-map",f"0:{track['index']}",
-        "-f","srt","-"],capture_output=True,check=True,text=True,timeout=120).stdout
-    def seconds(t):
-        h,m,s=t.replace(",",".").split(":")
-        return int(h)*3600+int(m)*60+float(s)
-    cues=[]
-    for block in re.split(r"\n\s*\n",raw.strip()):
-        lines=block.splitlines()
-        if len(lines)>=3 and " --> " in lines[1]:
-            a,b=lines[1].split(" --> ")
-            value=re.sub("<[^>]+>",""," ".join(lines[2:])).strip()
-            if value:cues.append(dict(start=seconds(a),end=seconds(b),text=value))
-    return cues or None
-
-
 def prepare_dialogue(manager,run,root,services,config,ask):
     for ep in run["episodes"]:
         if "lines" in ep:continue
@@ -107,29 +88,25 @@ def prepare_dialogue(manager,run,root,services,config,ask):
             ep["lines"]=[]
             continue
         if "source_lines" not in ep:
-            original=manager.store.path/"videos"/run["project_id"]/(ep["id"]+ep["extension"])
-            cues=subtitles(original)
-            if cues is None:
-                if not services.keys.get("speech") or not services.profile.speech_model:
-                    raise MissingServices("speech")
-                duration=ep["frames"]/media.FPS
-                for start in range(ep.get("transcribed_to",0),math.ceil(duration),300):
-                    with TemporaryDirectory(dir=root/ep["id"]) as tmp:
-                        audio=Path(tmp)/"speech.mp3"
-                        subprocess.run(["ffmpeg","-nostdin","-v","error","-ss",str(start),"-i",str(root/ep["id"]/"source.mp4"),
-                            "-t","300","-vn","-ac","1","-ar","16000","-b:a","64k",str(audio)],check=True,timeout=180)
-                        rows=services.transcribe(audio)
-                    chunk=[]
-                    for c in rows:
-                        value=c["text"].strip()
-                        a,b=float(c["start"]),float(c["end"])
-                        if not math.isfinite(a+b) or a<0 or b<=a:raise ServiceFailure("台词时间戳无效")
-                        if value and start+a<duration:chunk.append(dict(start=start+a,end=min(duration,start+b),text=value))
-                    ep.setdefault("transcribed",[]).extend(chunk)
-                    ep["transcribed_to"]=start+300
-                    manager.save(run)
-                cues=ep.pop("transcribed",[])
-            ep["source_lines"]=cues
+            if not services.keys.get("speech") or not services.profile.speech_model:
+                raise MissingServices("speech")
+            duration=ep["frames"]/media.FPS
+            for start in range(ep.get("transcribed_to",0),math.ceil(duration),300):
+                with TemporaryDirectory(dir=root/ep["id"]) as tmp:
+                    audio=Path(tmp)/"speech.mp3"
+                    subprocess.run(["ffmpeg","-nostdin","-v","error","-ss",str(start),"-i",str(root/ep["id"]/"source.mp4"),
+                        "-t","300","-vn","-ac","1","-ar","16000","-b:a","64k",str(audio)],check=True,timeout=180)
+                    rows=services.transcribe(audio)
+                chunk=[]
+                for c in rows:
+                    value=c["text"].strip()
+                    a,b=float(c["start"]),float(c["end"])
+                    if not math.isfinite(a+b) or a<0 or b<=a:raise ServiceFailure("台词时间戳无效")
+                    if value and start+a<duration:chunk.append(dict(start=start+a,end=min(duration,start+b),text=value))
+                ep.setdefault("transcribed",[]).extend(chunk)
+                ep["transcribed_to"]=start+300
+                manager.save(run)
+            ep["source_lines"]=ep.pop("transcribed",[])
             manager.save(run)
     character_names.prepare(manager,run,config,ask)
     character_names.prepare_dialogue_names(manager,run,config,ask)
@@ -843,7 +820,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
         if override is None and (draft:=job.get("h3_segment_draft")):
             entries=describe_references(run["video_family"],names,associations,tiles)
             if not preview:
-                inputs,_=h3_segment_inputs(run,ep,job,cues,entries)
+                inputs,_=h3_segment_inputs(run,ep,job,cues,entries,self_hosted="output_frames" in draft["inputs"])
                 if inputs!=draft["inputs"]:
                     raise ServiceFailure("本段的参考图、时间或对白已更新，请重新解析分镜后再生成。")
             return direct_h3_submission(run,draft["prompt"],entries),refs
@@ -1325,18 +1302,43 @@ def prepare_storyboard(run,directory,*,gateway=False,restored_plans=(),analyze_s
     run["board"]["revision"]+=1
 
 
-def h3_segment_inputs(run,ep,job,cues,references):
+def h3_evidence_end(ep,job,cues):
+    """Leave a short lead-in to the next line out of the outgoing hard-cut evidence."""
+    end=job["start"]+job["frames"]
+    if not any(section["start"]==end and section.get("hard_cut") for i in job["shots"]
+               for section,_ in section_ranges(ep["clips"][i])):
+        return end
+    following=next((other for other in ep["jobs"] if other["start"]==end),None)
+    if following is None:
+        return end
+    earliest=max(job["start"]+1,end-media.FPS//2)
+    cut=end
+    for line in ep.get("lines",[]):
+        first=round(line["start"]*media.FPS)
+        last=line["end"]*media.FPS
+        if earliest<=first<cut and line not in cues and end<last<=end+following["frames"]:
+            cut=first
+    return cut
+
+
+def h3_segment_inputs(run,ep,job,cues,references,*,self_hosted=False):
     images=run["board"]["images"]
-    plan=output_timing(job,cues,run["locale"],full_timing=True)
-    shots,at=h3_segment.shot_windows(ep,job,plan)
+    analysis=job
+    timing={}
+    if self_hosted:
+        frames=h3_comfyui.output_frames(job["duration"])
+        timing["output_frames"]=frames
+        analysis=dict(job,duration=frames/media.FPS,frames=h3_evidence_end(ep,job,cues)-job["start"])
+    plan=output_timing(analysis,cues,run["locale"],full_timing=True)
+    shots,at=h3_segment.shot_windows(ep,analysis,plan)
     dialogue=[dict(speaker=cue["speaker"],start=timing["at"],end=timing["finish_by"],
                    tag=video_prompt.h3_dialogue_tag(cue["text"],run["locale"]))
               for cue,timing in zip(cues,planned_dialogue(ep,plan,cues))]
     asset_keys=list(dict.fromkeys([*job_assets(run,ep,job),
                  *(ep["clips"][i]["keyframe"] for i in job["shots"] if ep["clips"][i].get("keyframe"))]))
-    return dict(shots=shots,duration_seconds=job["duration"],references=references,
+    return dict(shots=shots,duration_seconds=analysis["duration"],references=references,
                 versions={key:images[key].get("version") for key in asset_keys},
-                country=run["country"],locale=run["locale"],dialogue=dialogue),at
+                country=run["country"],locale=run["locale"],dialogue=dialogue,**timing),at
 
 
 def h3_reference_roles(run,references):
@@ -1366,11 +1368,11 @@ def h3_dialogue_bindings(run,cues,references,dialogue,roles):
     return bound
 
 
-def analyze_h3_segment(run,ep,folder,job,i,cues,config,ask,*,sample_fps=None):
+def analyze_h3_segment(run,ep,folder,job,i,cues,config,ask,*,sample_fps=None,self_hosted=False):
     tiles={}
     refs,names,associations,_=video_reference_plan(run,ep,folder,job,i,tiles=tiles)
     entries=describe_references(run["video_family"],names,associations,tiles)
-    inputs,at=h3_segment_inputs(run,ep,job,cues,entries)
+    inputs,at=h3_segment_inputs(run,ep,job,cues,entries,self_hosted=self_hosted)
     images=run["board"]["images"]
     roles=h3_reference_roles(run,entries)
     names=run.get("character_names",{})

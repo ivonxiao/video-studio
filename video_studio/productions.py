@@ -1461,7 +1461,7 @@ class Production:
                     native_av.refresh_jobs(run)
                 def analyze_segment(ep,job,i,cues):
                     native_av.analyze_h3_segment(run,ep,directory/ep["id"],job,i,cues,config,director.ask,
-                                                 sample_fps=sample_fps)
+                                                 sample_fps=sample_fps,self_hosted=profile.video_protocol()=="h3-comfyui")
                 native_av.prepare_storyboard(run,directory,gateway=profile.uses_seedance_asset_library(),
                                              analyze_segment=analyze_segment if run["video_family"]=="minimax-h3" else None)
                 self.save(run)
@@ -2130,6 +2130,8 @@ def production_router(store,manager=None):
                                    revision:int=Body(embed=True,ge=0)):
         with store.connect() as conn:
             run,ep,index,job=prompt_context(conn,project_id,run_id,episode_id,start,revision)
+            self_hosted=(run["video_family"]=="minimax-h3" and
+                         manager.video_profile_for(conn,run).video_protocol()=="h3-comfyui")
         indices=set(job["shots"])
         selected_slot=native_av.prompt_slot(run["video_family"],job)
         observed_revision=job.get("draft_revision",0)
@@ -2143,7 +2145,8 @@ def production_router(store,manager=None):
             sample_fps=store.get(str(project_id))["storyboard_sample_fps"]
             if direct_h3:
                 native_av.analyze_h3_segment(run,ep,directory/ep["id"],job,index,
-                                             native_av.dialogue_by_job(ep)[index],config,director.ask,sample_fps=sample_fps)
+                                             native_av.dialogue_by_job(ep)[index],config,director.ask,sample_fps=sample_fps,
+                                             self_hosted=self_hosted)
             else:
                 source_shots.prepare(manager,run,directory,config,director.ask,
                                      selection={ep["id"]:indices},checkpoint=False,sample_fps=sample_fps)
@@ -2166,7 +2169,8 @@ def production_router(store,manager=None):
             if direct_h3:
                 cues=native_av.dialogue_by_job(current_ep)[current_index]
                 entries=native_av.reference_entries(current,current_ep,directory/current_ep["id"],current_job,current_index)
-                inputs,_=native_av.h3_segment_inputs(current,current_ep,current_job,cues,entries)
+                self_hosted=manager.video_profile_for(conn,current).video_protocol()=="h3-comfyui"
+                inputs,_=native_av.h3_segment_inputs(current,current_ep,current_job,cues,entries,self_hosted=self_hosted)
                 storyboard.require(inputs==job["h3_segment_draft"]["inputs"],"参考图、时间或对白已更新，请重新解析本段")
                 current_job.update({field:job[field] for field in ("prompt","prompt_format","h3_preview_format","h3_segment_draft")})
                 video_work.record_draft_edit(current,current_ep,[current_job])

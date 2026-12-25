@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 from fractions import Fraction
+from secrets import randbits
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -14,7 +15,6 @@ DEPTH_NODE = "DramaShiftH3Depth"
 ALIGNED_DEPTH_NODE = "DramaShiftH3AlignedDepth"
 MOTION_RULE = ("Use the supplied depth video as the camera and motion reference for the entire segment. "
                "Follow its shot timing, framing, and movements. Use the numbered pictures for visual appearance.")
-FIXED_SEED = 42
 SIZES = {"16:9": (1344, 768), "9:16": (768, 1344)}
 
 
@@ -26,8 +26,9 @@ def workflow(prompt, images, duration, ratio, *, guide=None, aligned=False, audi
     if aligned and not guide:
         raise ValueError("Aligned H3 requires a motion guide.")
     width, height = SIZES[ratio]
+    # Keep the seed exactly representable in ComfyUI's JavaScript clients.
     request = dict(version="ref2va-tela4-v1", images=images, prompt=prompt, frames=output_frames(duration),
-                   seed=FIXED_SEED, width=width, height=height, audio=audio)
+                   seed=randbits(53), width=width, height=height, audio=audio)
     if guide:
         request.update(version="vda-vits-tela4-v2",clip=guide)
     node=ALIGNED_DEPTH_NODE if aligned else DEPTH_NODE if guide else NODE

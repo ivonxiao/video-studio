@@ -151,6 +151,39 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(character_names.Names(run).replace("Lucasian / Lucas"),"Lucasian / 子衡")
         character_names.prepare(manager,run,None,lambda *_:self.fail("An assigned name must be reused"))
 
+    def test_dialogue_uses_audio_timing_even_when_the_source_has_subtitles(self):
+        from video_studio import character_names
+
+        cue=dict(start=.5,end=1.5,text="Words from the audio.")
+        episode=dict(id="episode",position=1,extension=".mp4",frames=48,audio=True)
+        run=dict(project_id="project",country="US",locale="en",episodes=[episode],agent=dict(assets=[],staging=[]))
+        transcribe=Mock(return_value=[cue])
+        services=SimpleNamespace(keys={"speech":"test-key"},profile=SimpleNamespace(speech_model="test-asr"),
+                                 transcribe=transcribe)
+
+        def ask(_config,_instructions,context,_pictures,schema):
+            self.assertEqual(context["lines"],[dict(index=0,**cue)])
+            return schema(lines=[native_av.Line(index=0,speaker="Narrator",text=cue["text"])])
+
+        with TemporaryDirectory() as tmp,patch.object(character_names,"prepare"),patch.object(character_names,"prepare_dialogue_names"):
+            root=Path(tmp)
+            original=root/"videos"/run["project_id"]/"episode.mp4"
+            original.parent.mkdir(parents=True)
+            source=root/"episode"/"source.mp4"
+            source.parent.mkdir()
+            video=root/"video.mp4"
+            subtitles=root/"overlay.srt"
+            make_source(video,True,duration=2)
+            subtitles.write_text("1\n00:00:00,100 --> 00:00:01,000\nDifferent words from the subtitles.\n")
+            subprocess.run(["ffmpeg","-v","error","-i",str(video),"-i",str(subtitles),
+                            "-c:v","copy","-c:a","copy","-c:s","mov_text",str(original)],check=True)
+            shutil.copyfile(original,source)
+            manager=SimpleNamespace(store=SimpleNamespace(path=root),save=Mock())
+            native_av.prepare_dialogue(manager,run,root,services,None,ask)
+        transcribe.assert_called_once()
+        self.assertEqual(episode["source_lines"],[cue])
+        self.assertEqual(episode["lines"][0]["start"],cue["start"])
+
     def test_applying_names_to_existing_dialogue_keeps_original_and_archived_take(self):
         from video_studio import character_names
 
@@ -796,6 +829,16 @@ class ProductionTest(unittest.TestCase):
         self.assertNotIn("h3_prompt_model",job)
         self.assertNotIn("submitted_motion_guide",job)
 
+    def test_h3_identical_submissions_use_fresh_seeds(self):
+        from video_studio import h3_comfyui
+
+        seeds=[1234,5678]
+        with patch.object(h3_comfyui,"randbits",side_effect=seeds):
+            requests=[h3_comfyui.workflow("Same shot",["ref.png"],4,"9:16") for _ in seeds]
+        payloads=[json.loads(request["prompt"]["14"]["inputs"]["request"]) for request in requests]
+        self.assertEqual([payload.pop("seed") for payload in payloads],seeds)
+        self.assertEqual(payloads[0],payloads[1])
+
     def test_h3_depth_guide_uploads_exact_silent_segment_separately_from_pictures(self):
         from video_studio import h3_comfyui
 
@@ -1059,6 +1102,30 @@ class ProductionTest(unittest.TestCase):
             image["version"]="visitor-v2"
             with self.assertRaisesRegex(ServiceFailure,"请重新解析分镜"):
                 native_av.job_request(run,episode,folder,job,0,[])
+
+    def test_self_hosted_h3_times_dialogue_to_actual_frames_and_excludes_next_speakers_lead_in(self):
+        job=dict(start=94,frames=247,duration=14,shots=[0],asset_ids=[],dialogue_timing=True)
+        following=dict(start=341,frames=126,duration=6,shots=[0],asset_ids=[])
+        sections=[dict(start=94,asset_ids=[]),dict(start=341,hard_cut=True,asset_ids=[])]
+        line=dict(start=12.16,end=13.92,speaker="Son",text="Don't keep Auntie Mei from moving in and living it up.")
+        next_line=dict(start=13.84,end=15.04,speaker="Mother",text="But they forgot.")
+        episode=dict(id="episode",jobs=[job,following],lines=[line,next_line],
+                     clips=[dict(start=94,frames=373,asset_ids=[],source_reading=dict(sections=sections))])
+        run=dict(country="CN",locale="en",video_family="minimax-h3",board=dict(images={}),
+                 agent=dict(assets=[],staging=[]))
+        first,later=native_av.dialogue_by_job(episode)
+        self.assertEqual((first,later),([line],[next_line]))
+        legacy,_=native_av.h3_segment_inputs(run,episode,job,first,[])
+        current,at=native_av.h3_segment_inputs(run,episode,job,first,[],self_hosted=True)
+        self.assertEqual((legacy["duration_seconds"],legacy["shots"][-1]["last_frame"]),(14,340))
+        self.assertEqual((current["output_frames"],current["shots"][-1]["last_frame"]),(328,331))
+        self.assertEqual(current["shots"][-1]["end"],"00:13.667")
+        self.assertAlmostEqual(at(332),328/24)
+        self.assertLess(current["dialogue"][0]["end"],328/24)
+        self.assertEqual((job["frames"],following["start"]),(247,341))
+        sections[1]["hard_cut"]=False
+        current,_=native_av.h3_segment_inputs(run,episode,job,first,[],self_hosted=True)
+        self.assertEqual(current["shots"][-1]["last_frame"],340)
 
     def test_h3_segment_sampling_scales_uniform_and_edge_density(self):
         from video_studio.h3_segment import source_frames

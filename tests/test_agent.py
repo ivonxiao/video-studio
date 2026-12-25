@@ -451,11 +451,11 @@ class AgentTest(TestCase):
                     old_revision=run["board"]["revision"]
                     from video_studio.native_av import VIDEO_OUTPUT_RULE
                     self.assertTrue(all(j["prompt"].startswith(VIDEO_OUTPUT_RULE) for e in run["episodes"] for j in e["jobs"]))
-                    from video_studio.native_av import LEGACY_SUBTITLE_RULE, final_video_prompt
-                    old=LEGACY_SUBTITLE_RULE+"\n演到门口停下"
+                    from video_studio.native_av import LEGACY_OVERLAY_RULE, LEGACY_SUBTITLE_RULE, final_video_prompt
+                    old=LEGACY_SUBTITLE_RULE+"\n"+LEGACY_OVERLAY_RULE+"\n演到门口停下"
                     self.assertEqual(final_video_prompt(old),VIDEO_OUTPUT_RULE+"\n演到门口停下")
                     self.assertEqual(final_video_prompt(final_video_prompt(old)),final_video_prompt(old))
-                    self.assertIn("禁止出现任何语言的字幕或文字叠加",VIDEO_OUTPUT_RULE)
+                    self.assertIn("按分镜保留人物姓名与身份关系",VIDEO_OUTPUT_RULE)
                     self.assertIn("禁止背景音乐（BGM）和任何配乐",VIDEO_OUTPUT_RULE)
                     preview=first["prompt"]+"\n镜头最后停留在信封上。"
                     run=client.post(prompt_url,json=dict(revision=old_revision,prompt=preview.removeprefix(VIDEO_OUTPUT_RULE+"\n"))).raise_for_status().json()

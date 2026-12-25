@@ -230,7 +230,8 @@ hard_cuts 是该镜头记录内已知的原片硬切时间，按切点分清前�
 同镜有多人时逐个追踪，交代各自的初始位置、移动或转身以及最终状态。刚出画的人按实际出画方向记录，暂时被挡住的人和留在场内但不再行动的人分别记录。镜头重新看到同一个人时延续已有身份和造型。场景布局和道具沿用前段状态，只有看见移动、交接或换场时才更新。
 把剧情所需的信息直接写进实际可见的动作和反应。静止或空镜如实记录。
 分镜是对画面的观察，不能把上下文台词当作已经发生的画面，也不要虚构动机、对白或镜头。只描述说话时可见的视线或表情，不复述或概括嘴里说的内容，台词由独立的对白轨安排。
-忽略画面上叠加的字幕、标题、片尾提示、水印和其他图层文字；不要用字幕推断台词、说话人或时点。保留剧情需要的实物文字及其载体，例如信件、招牌和手机屏幕。
+忽略对白、旁白、翻译和音效字幕，以及水印和非剧情宣传字样。台词、说话人和时点只以音频对白轨为准。
+保留剧情相关的画面文字，包括叠加的人物姓名与身份关系、时间与日期、时间跳转、地点和剧情说明，也包括信件、招牌和手机屏幕上的关键文字。把看清的原文放在引号中，写进实际出现阶段的画面描述，记录出现或消失、位置及其呈现方式或实物载体。不猜测看不清的内容，不把画面文字写成对白。
 possible_assets 是候选资产，并非出场名单。visible_assets 只返回本镜采样中确实入画的候选编号，
 画外对白、前后镜出现、或当集其他时段出现都不算。人物选实际穿戴的具体造型，能区分时只选对应造型；空镜写 Visible assets: none。
 在 opening、change、closing、camera 或 continuation 的正文里，用 possible_assets 中给出的 <Asset N> 标签指代已确认角色、场景或道具。标签直接放在它实际入画、移动、被交接或影响构图的句子里，避免只在句首列一遍编号。同镜动作涉及两名已绑定人物时，把各自的标签放到对应动作一侧。
@@ -253,10 +254,14 @@ Ignore blank cells. PREV is context immediately before the numbered frames. Use 
 boundary for a cut or continuous motion. It is outside the requested time range.
 
 Write every shot and section's opening, change, closing, continuation, camera and story directly in natural
-English, including when candidate names are in another language. Preserve <Asset N> labels verbatim. Preserve
-exact visible words in quotation marks, tied to the object carrying the writing. Omit overlays and subtitles.
-Dialogue belongs to a separate audio-based track. Ignore subtitles when identifying speech, speakers,
-or timing. Describe visible speech or reactions without inventing spoken text.
+English, including when candidate names are in another language. Preserve <Asset N> labels verbatim.
+Ignore captions for dialogue, narration, translations or sound effects, as well as watermarks and promotional text.
+Record story-relevant on-screen text, including character names and relationships, dates, times, elapsed time,
+locations and explanatory cards. Include writing on objects when it matters to the story. Quote readable source
+wording in the visual field for the phase where it appears. Describe its placement and when it appears or
+disappears in the sampled sequence. For in-world text, identify the object or screen carrying it.
+Dialogue, speaker identity and speech timing come from the separate audio-based track. Describe visible speech
+or reactions without inventing spoken text or reading visual text aloud.
 
 Write only actions and details visible in the samples. Use opening to establish subjects' screen positions,
 facing, pose and prop ownership. In change, state who acts, toward what, and in which order. Describe contact,

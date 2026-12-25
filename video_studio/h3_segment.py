@@ -69,8 +69,15 @@ lip poses while listening and incidental mouth movements before or after speakin
 If the speaker's mouth is off-screen or obscured, state where the voice is heard from and keep the
 mouth out of view. Preserve a separate mouth action only when the frames clearly show an independent
 event with a distinct effect, such as exhaling visible smoke, at its observed time.
-Ignore source subtitles and overlays, including any cues they suggest about speech or timing.
-Use the supplied audio-based dialogue track for spoken words and timing. Preserve visible in-world text when it matters.
+Ignore dialogue, narration, translation and sound-effect subtitles, as well as watermarks and promotional text.
+Keep source text that carries story information, including on-screen character introductions and relationships,
+dates, times, elapsed time, locations, explanatory cards and meaningful writing on objects or screens.
+In each relevant shot, quote the exact text to render in the supplied target locale and format dates, times and
+numbers for the target country. Use the approved character names, including when the text names someone off-screen.
+Preserve the facts, placement, and visible interval of the writing. Adapt typography and reading direction
+to the target language and keep in-world text on its carrier.
+Do not invent unreadable text. Keep on-screen writing visual only, with no <d> tag. Use only the supplied
+audio-based dialogue track for spoken words, speakers and speech timing.
 Omit ambient sound, sound effects, and music throughout the prompt. Write spoken dialogue only
 inside the supplied <d> tags in the relevant shots. Keep overall_soundscape set to N/A even when
 the segment has scripted dialogue.
@@ -189,7 +196,7 @@ class H3SegmentPrompt:
             ends=[match.start() for match in headings[1:]]+[len(visual)]
             for n,(heading,end,window) in enumerate(zip(headings,ends,context["shots"]),1):
                 if minimum:=window.get("required_interior_times",0):
-                    prose=video_prompt._DIALOGUE.sub("",visual[heading.end():end])
+                    prose=video_prompt._QUOTED.sub("",visual[heading.end():end])
                     clocks=set(CLOCK.findall(prose))
                     if any(not window["time"]<=clock<=window["end"] for clock in clocks-dialogue_times):
                         raise ModelTextError(f"Keep [Shot {n}] timing landmarks within {window['time']}–{window['end']}.")

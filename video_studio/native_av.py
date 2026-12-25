@@ -23,7 +23,7 @@ SHORT_DRAFT_MERGE_SECONDS = 5
 LOCALIZATION_PREFIX = "项目本地化要求 · "
 SOURCE_BACKGROUND_PREFIX = "原作剧情背景"
 LEGACY_SUBTITLE_RULE = "成片要求：全片禁止输出任何语言的字幕，包括对白字幕、旁白字幕、翻译字幕和音效字幕。台词仅通过声音呈现；参考画面已有的字幕也须去除。保留剧情需要的招牌、信件、手机屏幕等场景内文字。"
-VIDEO_OUTPUT_RULE = (
+LEGACY_OVERLAY_RULE = (
     "成片要求：全程输出纯画面，禁止出现任何语言的字幕或文字叠加，包括对白字幕、旁白字幕、翻译字幕、"
     "音效字幕、人物姓名条、标题卡和角标。参考素材中已有的叠字和字幕也须去除。"
     "招牌、信件或手机屏幕上与剧情有关的文字仅在对应实物上呈现。"
@@ -32,16 +32,28 @@ VIDEO_OUTPUT_RULE = (
 )
 
 
+VIDEO_OUTPUT_RULE = (
+    "成片要求：禁止对白、旁白、翻译及音效字幕，去除水印和非剧情宣传字样。"
+    "按分镜保留人物姓名与身份关系、时间日期、地点和剧情说明等画面文字，保留其出现时点、位置和呈现方式。"
+    "实物文字仅在对应载体上显示。画面文字只展示，台词按对白轨发声。"
+    "全程禁止背景音乐（BGM）和任何配乐，包括片头、转场和片尾音乐。"
+    "只保留分镜指定的对白、旁白、现场环境声和动作声。此要求适用于所有镜头和参考素材。"
+)
+VIDEO_OUTPUT_RULES = {VIDEO_OUTPUT_RULE,LEGACY_OVERLAY_RULE,LEGACY_SUBTITLE_RULE}
+LEGACY_H3_OVERLAY_RULES = {
+    "Preserve the observed action and spatial continuity. Add no unlisted people, actions, transitions, subtitles, overlays, or watermarks.",
+    "Omit subtitles, overlays, and watermarks from the references. Keep story-relevant in-world text on the object that carries it.",
+}
+
+
 def final_video_prompt(text, *, target=None):
     if h3_segment.is_prompt(text):
         return video_prompt.h3_dialogue_only(h3_segment.normalize_subject_labels(text))
     # Older editable drafts included a brand instruction that implied subtitles.
     text=text.replace("Apply the same substitutions to any legacy quoted brand in spoken dialogue or subtitles.",
                       "Apply the same substitutions to any legacy quoted brand in spoken dialogue.")
-    first,_,rest=text.partition("\n")
-    if first in (LEGACY_SUBTITLE_RULE,VIDEO_OUTPUT_RULE):
-        text=rest
-    text="\n".join(line for line in text.split("\n") if not line.lstrip().startswith(SOURCE_BACKGROUND_PREFIX))
+    text="\n".join(line for line in text.split("\n") if line not in VIDEO_OUTPUT_RULES
+                   and not line.lstrip().startswith(SOURCE_BACKGROUND_PREFIX))
     if target:
         rule=(f"{LOCALIZATION_PREFIX}目标市场 {target['country']}，目标语言 {target['locale']}。"
               "按当地生活环境和剧情年代呈现人物造型、场景和道具。"
@@ -50,7 +62,7 @@ def final_video_prompt(text, *, target=None):
               "同一角色在连续镜头中沿用所绑定稿的脸、发型、体型和整套服装。只有明确换装时才改变造型。"
               "对白只使用目标语言，按对白安排的说话人和时段，逐句准确、清楚地说出引号内的台词。"
               "镜头动作仅提供表演与构图，未安排台词的时间只保留环境声与动作声，不即兴补说或提前说下一镜的台词。"
-              "剧情需要的实物文字使用目标语言和当地书写习惯。")
+              "剧情相关的叠加文字和实物文字使用目标语言，采用已定稿的本地化角色姓名及当地日期、时间和数字格式，保留原意。")
         body=[line for line in text.splitlines() if not line.startswith(LOCALIZATION_PREFIX)]
         text="\n".join([rule,*body])
     return VIDEO_OUTPUT_RULE+"\n"+text if text else VIDEO_OUTPUT_RULE
@@ -745,7 +757,7 @@ def remap_prompt_references(prompt,old,new,*,images=None):
 
 
 def editable_prompt_body(prompt):
-    lines=[line for line in prompt.splitlines() if line not in {VIDEO_OUTPUT_RULE,LEGACY_SUBTITLE_RULE}
+    lines=[line for line in prompt.splitlines() if line not in VIDEO_OUTPUT_RULES
            and not line.lstrip().startswith(SOURCE_BACKGROUND_PREFIX)
            and not line.startswith((LOCALIZATION_PREFIX,"定稿参考：","角色定稿中的不同视角","同一角色换装：",
                                     "视频道具定稿 ","照片道具 ","逐镜资产绑定：","镜头引用 "))]
@@ -754,7 +766,7 @@ def editable_prompt_body(prompt):
             body=line[heading.end():]
             transition=video_prompt.CONTINUOUS_CAMERA if body.startswith(video_prompt.CONTINUOUS_CAMERA) else ""
             body=re.sub(r"^(?:本镜(?:使用|参考)[^。\n]*。|本镜无已绑定的参考资产。)\s*","",body.removeprefix(transition))
-            lines[index]=line[:heading.end()]+transition+video_prompt.without_overlays(body)
+            lines[index]=line[:heading.end()]+transition+video_prompt.without_discarded_screen_text(body)
     return "\n".join(lines)
 
 
@@ -985,11 +997,11 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                 after_change=start>clip["start"]+(clip["frames"]-1)/2
                 accessory_note=wearable_continuity.prompt_lines(plan,people,includes_change="change" in shot,
                                                                after_change=after_change,english=h3)
-            phases=[video_prompt.without_inferred_speech(video_prompt.without_overlays(shot[k]))
+            phases=[video_prompt.without_inferred_speech(video_prompt.without_discarded_screen_text(shot[k]))
                     for k in ("opening","change","closing") if shot.get(k)]
             if shot.get("opening"):
                 phases[0]=video_prompt.without_conflicting_group_stance(phases[0],actors)
-            camera=video_prompt.without_overlays(shot["camera"])
+            camera=video_prompt.without_discarded_screen_text(shot["camera"])
             end="。"
             if h3:
                 visual_parts=[text for part in (camera,*phases) if (text:=part.strip(" 。"))]
@@ -1000,7 +1012,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                     visual="。".join(visual_parts)
                 excerpt=shot.get("story_context") or shot.get("change") or shot.get("closing")
                 if excerpt:
-                    synopsis=rewrite_visual(video_prompt.without_inferred_speech(video_prompt.without_overlays(excerpt)),
+                    synopsis=rewrite_visual(video_prompt.without_inferred_speech(video_prompt.without_discarded_screen_text(excerpt)),
                                             index,keys=keys)
                     synopsis=" ".join(synopsis.split())
                     if synopsis:
@@ -1040,7 +1052,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                 parts.append("说话人可见时口型跟随台词。现场其他人物保持闭嘴，以表情和动作回应。")
 
     else:
-        parts.extend(f"镜头 {shot}（约 {at:g} 秒）："+rewrite_visual(video_prompt.without_overlays(note),shot-1)
+        parts.extend(f"镜头 {shot}（约 {at:g} 秒）："+rewrite_visual(video_prompt.without_discarded_screen_text(note),shot-1)
                      for at,shot,note in beats)
     if voices and not h3:parts.append("声线："+"；".join(f"{k}，{rewrite_visual(v)}" for k,v in voices.items()))
     if h3:
@@ -1085,7 +1097,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
             parts.append("本段只有环境声和分镜指定的动作声，保持无对白。")
     amounts=currency.reference_amounts(images[key] for key in asset_ids)
     if amounts:parts.append(("Visible amounts: " if h3 else "画面金额：")+"; ".join(amounts))
-    parts.extend(rewrite_visual(video_prompt.without_overlays(note)) for note in notes)
+    parts.extend(rewrite_visual(video_prompt.without_discarded_screen_text(note)) for note in notes)
     parts.append(brand_guide(run)+" Apply the same substitutions to any legacy quoted brand in spoken dialogue.")
     text="\n".join(parts)
     if override is not None:
@@ -1100,7 +1112,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
         for line in override.splitlines():
             if line.startswith(LOCALIZATION_PREFIX):
                 continue
-            if line in {VIDEO_OUTPUT_RULE,LEGACY_SUBTITLE_RULE,BRAND_RULE} or line.startswith(
+            if line in VIDEO_OUTPUT_RULES or line==BRAND_RULE or line.startswith(
                 ("定稿参考：","角色定稿中的不同视角","同一角色换装：","镜头引用 ","视频道具定稿 ","照片道具 ")
             ):
                 lines.append(line)
@@ -1110,9 +1122,9 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                 line=line.split("。剧情：",1)[0]
             heading=video_prompt.EDITOR_SHOT.match(line)
             if heading:
-                line=line[:heading.end()]+video_prompt.without_overlays(line[heading.end():])
+                line=line[:heading.end()]+video_prompt.without_discarded_screen_text(line[heading.end():])
             elif line.strip() not in spoken:
-                line=video_prompt.without_overlays(line)
+                line=video_prompt.without_discarded_screen_text(line)
             index=int(match[1])-1 if match else None
             if heading and index in shot_assets:
                 description=rewrite_visual(line[heading.end():],index)
@@ -1122,7 +1134,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
                 line=rewrite_visual(line,index)
             lines.append(line)
         for note in notes:
-            correction=rewrite_visual(video_prompt.without_overlays(note))
+            correction=rewrite_visual(video_prompt.without_discarded_screen_text(note))
             if correction and correction not in lines:
                 lines.append(correction)
         text="\n".join(lines)
@@ -1387,6 +1399,7 @@ def analyze_h3_segment(run,ep,folder,job,i,cues,config,ask,*,sample_fps=None,sel
     ]
     context["text_only_references"]=[note for key in inputs["versions"]
                                      if (note:=video_reference_note(images[key]))]
+    context["character_name_aliases"]={source:preferred for source,(_,preferred) in character_names.Names(run).aliases.items()}
     context["brand_rules"]=brand_guide(run)
     prompt=h3_segment.write_prompt(config,ask,folder/"source.mp4",context,refs,at,sample_fps)
     job.update(prompt=direct_h3_submission(run,prompt,entries),
@@ -1396,12 +1409,13 @@ def analyze_h3_segment(run,ep,folder,job,i,cues,config,ask,*,sample_fps=None,sel
 
 def direct_h3_submission(run,text,references):
     text=video_prompt.h3_dialogue_only(h3_segment.normalize_subject_labels(text))
+    text="\n".join(line for line in text.split("\n") if line.strip() not in LEGACY_H3_OVERLAY_RULES)
     images=run["board"]["images"]
     has_location=any(images.get(key,{}).get("kind")=="settings" for ref in references for key in ref["asset_ids"])
     has_dialogue=bool(video_prompt.spoken_quotes(text,h3=True))
     rules=[
         *video_prompt.h3_visual_rules(has_location=has_location,has_dialogue=has_dialogue),
-        "Omit subtitles, overlays, and watermarks from the references. Keep story-relevant in-world text on the object that carries it.",
+        video_prompt.h3_story_text_rule(run["country"],run["locale"]),
         video_prompt.H3_AUDIO_RULE,
         video_prompt.H3_BRAND_RULE,
         "Leave incidental objects unbranded. Keep any assigned fictional brand's exact spelling and emblem across shots.",
@@ -1445,7 +1459,8 @@ def submission_prompt(run,ep,job,text,references):
         task_types="keyframe completion + reference generation" if keyframe else "reference generation"
         definitions=h3_job_subject_definitions(run,ep,job,references)
         return video_prompt.h3_submission(text,references,run["board"]["images"],
-                                          task_types=task_types,subject_definitions=definitions)
+                                          task_types=task_types,subject_definitions=definitions,
+                                          story_text_rule=video_prompt.h3_story_text_rule(run["country"],run["locale"]))
     return text
 
 

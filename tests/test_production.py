@@ -258,7 +258,8 @@ class ProductionTest(unittest.TestCase):
             images[key]["parent"]="lead"
         catalog=[dict(item,candidate=key) for key,item in images.items()]
         outfit_a=dict(opening="女主穿藏青色西装走向红裙女宾客",change="周围宾客持续鼓掌，画面右侧弹出竖排白色“未完待续”字幕",
-                      closing="女主接过白色托盘，字幕保留在画面右侧区域",camera="全景平视",story="同一动作的重复复述")
+                      closing="女主接过白色托盘，旁白字幕出现在底部，人物姓名条写着“许晴／主办人”",
+                      camera="全景平视",story="同一动作的重复复述")
         outfit_b=dict(opening="女主穿红色外套向右转身",change="女主在说话，手机屏幕显示“CALL, NOW”",closing="停在门边",
                       camera="固定机位",story="重复复述")
         ep=dict(id="episode",clips=[dict(start=0,frames=24,asset_ids=["party","guest","tray"],source_reading=outfit_a),
@@ -277,7 +278,8 @@ class ProductionTest(unittest.TestCase):
         self.assertIn("周围宾客持续鼓掌",prompt)
         self.assertIn("手机屏幕显示“CALL, NOW”",prompt)
         self.assertNotIn("未完待续",prompt)
-        self.assertNotIn("字幕保留",prompt)
+        self.assertNotIn("旁白字幕出现在底部",prompt)
+        self.assertIn("人物姓名条写着“许晴／主办人”",prompt)
         self.assertIn("@图片4向右转身",prompt)
         self.assertIn("同一角色换装：@图片1、@图片4",prompt)
         self.assertIn("“请让女主接过白色托盘。”",prompt)
@@ -299,14 +301,15 @@ class ProductionTest(unittest.TestCase):
         slot=native_av.prompt_slot(run["video_family"],job)
         ep["prompt_edits"]={slot:native_av.LOCALIZATION_PREFIX+"目标市场 JP，目标语言 ja。\n"
                                   "镜头 1（0–2 秒）：缓慢推向门口，片尾显示“未完待续”。\n"
-                                  "招牌写着“EXIT”。\n右侧弹出片尾字幕。"}
+                                  "招牌写着“EXIT”。\n右侧弹出翻译字幕。\n片尾时间字卡显示“三年后”。"}
         edited,_=native_av.job_request(run,ep,folder,job,0,[],preview=True)
         self.assertIn("目标市场 US，目标语言 en-US",edited)
-        self.assertIn("实物文字使用目标语言",edited)
+        self.assertIn("当地日期、时间和数字格式",edited)
         self.assertIn("缓慢推向门口。",edited)
         self.assertIn("招牌写着“EXIT”。",edited)
         self.assertNotIn("未完待续",edited)
-        self.assertNotIn("弹出片尾字幕",edited)
+        self.assertNotIn("弹出翻译字幕",edited)
+        self.assertIn("片尾时间字卡显示“三年后”",edited)
         self.assertNotIn("目标市场 JP",edited)
         self.assertEqual(edited.count(native_av.LOCALIZATION_PREFIX),1)
 
@@ -1047,6 +1050,8 @@ class ProductionTest(unittest.TestCase):
         image=dict(kind="characters",name="Visitor",version="visitor-v1",status="approved")
         asset=dict(image,candidate="visitor")
         run=dict(country="US",locale="en",video_family="minimax-h3",
+                 character_names={"visitor":dict(name="Avery Chen",aliases={"访客甲":"full"}),
+                                  "owner":dict(name="Jordan Wu",aliases={"房主乙":"full"})},
                  board=dict(images={"visitor":image}),agent=dict(assets=[asset],staging=[]))
         opening=dict(start=0,frames=78,asset_ids=["visitor"])
         trailing=dict(start=78,frames=42,asset_ids=["visitor"],
@@ -1054,7 +1059,8 @@ class ProductionTest(unittest.TestCase):
         job=dict(start=0,frames=96,duration=4,shots=[0,1],asset_ids=["visitor"])
         episode=dict(id="ep",clips=[opening,trailing],jobs=[job])
         rendered=("subject_definitions:\n<Subject 1> is the visitor shown in <Picture 1>.\n"
-                  "detailed_description:\n[Shot 1] The camera holds on the doorway.\n"
+                  "detailed_description:\n[Shot 1] The camera holds on the doorway. "
+                  "A lower third reads “Avery Chen — Jordan Wu’s former tenant.”\n"
                   "[Shot 2] At 00:03.250, <Subject 1> takes a step toward the doorway.\n"
                   "overall_soundscape: N/A\nnon_diegetic_music: N/A")
 
@@ -1064,6 +1070,9 @@ class ProductionTest(unittest.TestCase):
             self.assertIn("Omit ambient sound, sound effects, and music throughout the prompt.",instructions)
             self.assertIn("overall_soundscape: N/A",instructions)
             self.assertIn("non_diegetic_music: N/A",instructions)
+            self.assertIn("quote the exact text to render in the supplied target locale",instructions)
+            self.assertEqual((context["country"],context["locale"]),("US","en"))
+            self.assertEqual(context["character_name_aliases"],{"访客甲":"Avery Chen","房主乙":"Jordan Wu"})
             self.assertEqual(context["references"][0]["label"],"<Picture 1>")
             self.assertEqual(pictures[0][0],"<Picture 1> approved reference")
             self.assertEqual((context["shots"][-1]["first_frame"],context["shots"][-1]["last_frame"]),(78,95))
@@ -1099,6 +1108,11 @@ class ProductionTest(unittest.TestCase):
             self.assertIn("When a brand is essential to the story, use",text)
             self.assertIn("Keep the camera and subjects on the indicated sides of physical boundaries.",text)
             self.assertIn("Omit ambient sound, sound effects, and background music.",text)
+            self.assertIn("Render the specified story-relevant on-screen text in en for the US market.",text)
+            self.assertIn("A lower third reads “Avery Chen — Jordan Wu’s former tenant.”",text)
+            obsolete=next(rule for rule in native_av.LEGACY_H3_OVERLAY_RULES if rule.startswith("Omit"))
+            self.assertEqual(native_av.direct_h3_submission(
+                run,text.replace("[Shot 1]",obsolete+"\n[Shot 1]"),entries),text)
             image["version"]="visitor-v2"
             with self.assertRaisesRegex(ServiceFailure,"请重新解析分镜"):
                 native_av.job_request(run,episode,folder,job,0,[])
@@ -1200,7 +1214,7 @@ class ProductionTest(unittest.TestCase):
         ])
         prompt=("detailed_description:\n[Shot 1] The camera holds on the window.\n"
                 "[Shot 2] At 00:02.000, the curtain starts to sway. By 00:04.200 it passes the window frame, "
-                "then drifts back until 00:08.500.\n"
+                "then drifts back until 00:08.500. The timer display shows \"09:41.000\".\n"
                 "overall_soundscape: N/A\nnon_diegetic_music: N/A")
         for music in ("non_diegetic_music: N/A","non_diegetic_music:","non_diegetic_music: None"):
             with self.subTest(music=music):
@@ -1243,7 +1257,7 @@ class ProductionTest(unittest.TestCase):
             "photo":dict(kind="props",name="Family photograph",version="approved",
                          localized_design=dict(version="approved",continuity="A keepsake displayed by the register.")),
         }
-        run=dict(video_family="minimax-h3",board=dict(images=images),
+        run=dict(video_family="minimax-h3",country="US",locale="en-US",board=dict(images=images),
                  character_names={"clerk":{"name":"Avery Chen"}})
         ep=dict(clips=[
             dict(start=0,frames=48,asset_ids=["apron","store","keys","photo"],source_reading=dict(
@@ -1292,6 +1306,7 @@ class ProductionTest(unittest.TestCase):
         self.assertNotIn("source role",result)
         self.assertNotIn("A keepsake displayed by the register.",result)
         self.assertNotIn("Avery Chen",definitions)
+        self.assertIn("Render the specified story-relevant on-screen text in en-US for the US market.",result)
         self.assertEqual(native_av.h3_job_subject_definitions(run,ep,dict(job,start=48,frames=24),refs),
                          {"raincoat":"the shop attendant whose raincoat appears in {reference}"})
         first_shot=result.split("[Shot 1] ",1)[1].split("\n[Shot 2]",1)[0]

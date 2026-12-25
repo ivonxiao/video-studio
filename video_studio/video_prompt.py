@@ -28,12 +28,14 @@ _DIALOGUE_TAG = r"<d>\[[^\]\r\n]+\] [^\r\n]*?</d>"
 _DIALOGUE = re.compile(_DIALOGUE_TAG)
 _QUOTED_TEXT = _DIALOGUE_TAG + r'|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"'
 _QUOTED = re.compile(rf"({_QUOTED_TEXT})")
-_VISUAL_SEPARATOR = re.compile(rf'{_QUOTED_TEXT}|(?P<separator>[ \t]*→[ \t]*|[，,。；;！？!?])')
+_VISUAL_SEPARATOR = re.compile(rf'{_QUOTED_TEXT}|(?P<separator>[ \t]*→[ \t]*|[，,。；;！？!?]|\.(?=\s|$))')
 _DUPLICATE_SEPARATOR = re.compile(
     rf'{_QUOTED_TEXT}|(?P<separator>[ \t]*→[ \t]*|[。；;！？!?]|(?<!\d)[，,]|[，,](?!\d)|\.(?=\s|$))')
 _SHOT_REFERENCES = re.compile(rf"(本镜(?:使用|参考)[ \t]*)({REFERENCE}(?:[ \t]*[、,，][ \t]*{REFERENCE})+)")
-_OVERLAY = re.compile(r"字幕|叠字|文字叠加|标题卡|字卡|姓名条|角标|水印|片[头尾](?:文字|字样|提示|标题)|"
-                      r"\b(?:subtitles?|text overlays?|title cards?|end cards?|lower thirds?|watermarks?)\b",re.I)
+_DISCARDED_TEXT = re.compile(
+    r"(?:对白|对话|台词|旁白|翻译|音效)字幕|水印|"
+    r"\b(?:watermarks?|(?:dialogue|speech|narration|translation|sound(?:[- ]effect)?)\s+(?:subtitles?|captions?))\b",
+    re.I)
 _END_LABEL = re.compile(r"未完待续|敬请期待|to be continued",re.I)
 _PRESENTATION = re.compile(r"画面|屏幕|出现|显示|浮现|弹出|竖排|字样|片尾|右侧|左侧|"
                            r"\b(?:appears?|shows?|displays?|pops? up|on[- ]screen)\b",re.I)
@@ -212,16 +214,16 @@ def without_conflicting_group_stance(opening,actors):
     return opening[:summary.start()]+("，"+summary[1]+detail if detail else "")+summary[3]
 
 
-def without_overlays(text):
-    """Remove source overlay cues from visual prose while retaining photographed text."""
-    if not (_OVERLAY.search(text) or _END_LABEL.search(text)):
+def without_discarded_screen_text(text):
+    """Remove caption and watermark cues while retaining story text."""
+    if not (_DISCARDED_TEXT.search(text) or _END_LABEL.search(text)):
         return text
 
-    def is_overlay(clause):
+    def is_discarded(clause):
         prose=re.sub(_QUOTED_TEXT,"",clause)
         if _PHYSICAL_WRITING.search(prose) or _NO_OVERLAY.search(prose):
             return False
-        return bool(_OVERLAY.search(prose) or (
+        return bool(_DISCARDED_TEXT.search(prose) or (
             _END_LABEL.search(clause) and not _SPOKEN.search(prose)
             and (_PRESENTATION.search(prose) or not prose.strip(" ：:") or _END_LABEL.fullmatch(prose.strip()))
         ))
@@ -234,12 +236,12 @@ def without_overlays(text):
         clauses.append((text[start:match.start()],separator))
         start=match.end()
     clauses.append((text[start:],""))
-    if not any(is_overlay(clause) for clause,_ in clauses):
+    if not any(is_discarded(clause) for clause,_ in clauses):
         return text
     kept=[]
     for clause,separator in clauses:
-        if is_overlay(clause):
-            if kept and separator in {"。","！","？","!","?"}:
+        if is_discarded(clause):
+            if kept and separator in {"。","！","？",".","!","?"}:
                 kept[-1]=(kept[-1][0],separator)
         else:
             kept.append((clause,separator))
@@ -381,7 +383,8 @@ def h3_subject_clause(text):
 
 
 def h3_visual_rules(*,has_location,has_dialogue):
-    rules=["Preserve the observed action and spatial continuity. Add no unlisted people, actions, transitions, subtitles, overlays, or watermarks."]
+    rules=["Preserve the observed action and spatial continuity. Add no unlisted people, actions, or transitions.",
+           "Omit dialogue, narration, translation and sound-effect subtitles, as well as watermarks and promotional text."]
     if has_location:
         rules.append("Use location references for the layout and set dressing. Follow each shot's camera placement and framing.")
     rules.append("Keep the camera and subjects on the indicated sides of physical boundaries. "
@@ -389,6 +392,13 @@ def h3_visual_rules(*,has_location,has_dialogue):
     if has_dialogue:
         rules.append("Speak only the scripted lines within their marked time windows.")
     return rules
+
+
+def h3_story_text_rule(country,locale):
+    return (f"Render the specified story-relevant on-screen text in {locale} for the {country} market. "
+            "Use localized character names and relationships and local date, time and number formats. "
+            "Keep the story information, its placement and when it appears. Keep writing on the object or screen that carries it. "
+            "Keep this text visual only.")
 
 
 def h3_dialogue_only(text):
@@ -404,7 +414,8 @@ def h3_brand_replacement(line):
             else f"For the story-essential brand {brand}, use {design}.")
 
 
-def h3_submission(prompt, references=(), images=None, *, task_types="reference generation", subject_definitions=None):
+def h3_submission(prompt, references=(), images=None, *, task_types="reference generation", subject_definitions=None,
+                  story_text_rule=""):
     """Render the preview in MiniMax's prompt structure and language conventions."""
     if prompt.lstrip().startswith(("subject_definitions:", "integrated_multimodal_description:")):
         return h3_dialogue_only(prompt)
@@ -534,4 +545,6 @@ def h3_submission(prompt, references=(), images=None, *, task_types="reference g
         sections.extend(["integrated_multimodal_description:",style,rules])
         if summary and references:
             sections.append(summary)
+    if story_text_rule:
+        sections.append(story_text_rule)
     return "\n".join([*sections,H3_AUDIO_RULE,*lines,H3_NO_SOUNDSCAPE,H3_NO_MUSIC])

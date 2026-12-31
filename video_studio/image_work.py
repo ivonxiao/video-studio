@@ -70,7 +70,7 @@ class ImageWork:
             check_run_active()
             if item["status"] != "pending":
                 return
-            if prepare:
+            if prepare and not item.get("edit_source_version"):
                 prepare_asset_designs(self, self.run, self.folder, [item], waiting=self.unlocked)
             rebuilding={candidate["id"] for candidate in storyboard.redraw_items(self.run)}
             if rebuilding.intersection(item["refs"]):

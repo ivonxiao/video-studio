@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Checkbox,Input,Modal,Pagination,Segmented,Space,Tag,message} from 'antd';
+import {Alert,Button,Checkbox,Input,Modal,Pagination,Popconfirm,Radio,Segmented,Space,Tag,message} from 'antd';
+import {HistoryOutlined,PictureOutlined} from '@ant-design/icons';
 import {PreviewButton} from './image-preview.jsx';
 import {marketLabel} from './market.js';
 import {ImageFailureDetails,imageFailureTitle} from './image-failure.jsx';
@@ -15,6 +16,14 @@ const redrawColors={queued:'processing',running:'processing',stopping:'warning',
   waiting_base:'warning',completed:'success',failed:'error',cancelled:'default'};
 const isReady=item=>['approved','ready'].includes(item.status);
 const category=item=>item.parent?'looks':item.kind;
+const versionModes={edit:'图片编辑',regenerate:'重新生成'};
+const versionLabel=version=>'版本 '+version.number;
+const isApproved=version=>version.current&&version.status==='approved';
+function VersionStatus({version}){
+  if(isApproved(version))return <Tag color="green">当前核准版</Tag>;
+  if(version.status==='ready')return <Tag color="gold">待核准</Tag>;
+  return <Tag>历史版本</Tag>;
+}
 export function ReferenceImage({href,label,box,episode}){
   if(!box||!episode?.width||!episode?.height)return <img loading="lazy" alt={label} src={href}/>;
   const {width,height}=episode;
@@ -37,12 +46,18 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
   const [batchError,setBatchError]=useState('');
   const [editing,setEditing]=useState('');
   const [note,setNote]=useState('');
+  const [editVersion,setEditVersion]=useState(null);
+  const [submitMode,setSubmitMode]=useState(null);
   const [filter,setFilter]=useState(initial?category(initial):'all');
   const [page,setPage]=useState(()=>initial?Math.floor(Object.values(run.board.images)
     .filter(item=>category(item)===category(initial)).findIndex(item=>item.id===initial.id)/pageSize)+1:1);
   const [checking,setChecking]=useState(false);
   const [submitError,setSubmitError]=useState('');
   const [versionRequest,setVersionRequest]=useState(null);
+  const [historyId,setHistoryId]=useState('');
+  const [historyPage,setHistoryPage]=useState(1);
+  const [pickedVersion,setPickedVersion]=useState(null);
+  const [editOnly,setEditOnly]=useState(false);
   const [versionFailure,setVersionFailure]=useState(null);
   const [focusAsset,setFocusAsset]=useState(initial?.id||'');
   const [notice,noticeContext]=message.useMessage();
@@ -85,6 +100,15 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     setChecked(old=>on?[...new Set([...old,...ids])]:old.filter(id=>!changed.has(id)));
   }
   const selected=run.board.images[editing];
+  const editSource=selected?.version_history?.find(version=>version.version===editVersion);
+  const canEditSource=selected?.kind!=='shot'&&canRedraw(selected)&&Boolean(editSource);
+  const historyAsset=run.board.images[historyId];
+  const historyVersions=historyAsset?.version_history||[];
+  const historyPageSize=12;
+  const currentHistoryPage=Math.min(historyPage,Math.max(1,Math.ceil(historyVersions.length/historyPageSize)));
+  const pageStart=(currentHistoryPage-1)*historyPageSize;
+  const pageVersions=historyVersions.slice(pageStart,pageStart+historyPageSize);
+  const choice=pageVersions.find(version=>version.version===pickedVersion);
   const redraw=run.image_redraw_status;
   const recentRedraw=useRecentResult(redraw?.finished_at);
   const showRedraw=redraw&&(redraw.state!=='completed'||recentRedraw);
@@ -119,51 +143,70 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     setFocusAsset(redrawAsset.id);
   }
 
-  function openRedraw(item){
+  function openRedraw(item,source=null){
     setEditing(item.id);
-    setNote(item.status==='waiting_base'?(item.redraw_note||''):'');
+    setEditOnly(Boolean(source));
+    setEditVersion(source?.version||(isReady(item)?item.version:item.version_history?.[0]?.version)||null);
+    setNote(!source&&item.status==='waiting_base'?(item.redraw_note||''):'');
     setSubmitError('');
   }
 
-  async function approve(item){
-    if(await act(base+'/design',{action:'approve',revision:run.board.revision,image_id:item.id})){
-      notice.success({content:item.name+'已核准',duration:10});
-    }
+  function openVersions(item){
+    setHistoryId(item.id);
+    setHistoryPage(1);
+    setPickedVersion(item.version_history[0]?.version);
+    setVersionFailure(null);
   }
 
-  async function activateVersion(item,version){
-    if(busy||!editable||version.error)return;
+  async function changeVersion(action){
+    if(!choice||busy||!editable||versionRequest)return;
     setVersionFailure(null);
-    setVersionRequest(version.version);
+    setVersionRequest(action);
     try {
-      const switched=await act(base+'/design',{action:'activate_version',revision:run.board.revision,
-        image_id:item.id,image_version:version.version},async error=>{
+      const accepted=await act(base+'/design',{action,revision:run.board.revision,
+        image_id:historyAsset.id,image_version:choice.version},async error=>{
         if(error.status===409)await refreshDesign();
-        setVersionFailure({id:item.id,message:error.message});
+        setVersionFailure({id:historyAsset.id,message:error.message});
       });
-      if(switched)notice.success({content:item.name+'已切换并核准',duration:10});
+      if(accepted){
+        const deleted=action==='delete_version';
+        const result=deleted?'已删除':'已核准并使用';
+        notice.success({content:historyAsset.name+' · '+versionLabel(choice)+result,duration:10});
+        if(deleted)setPickedVersion(null);
+        else setHistoryId('');
+      }
     } finally {
       setVersionRequest(null);
     }
   }
 
-  async function submit(){
-    if(!canRedraw(selected)||checking||busy)return;
+  async function submit(mode){
+    if(!canRedraw(selected)||checking||busy||submitMode)return;
+    if(mode==='edit'&&(!canEditSource||!note.trim()))return;
     setSubmitError('');
-    const accepted=await act(base+'/design',{action:'redraw',revision:run.board.revision,image_id:selected.id,image_version:selected.version,note:note.trim()},async error=>{
-      const refreshed=error.status===409&&await refreshDesign();
-      setSubmitError(refreshed&&error.message==='图片状态已更新，请刷新后重试'
-        ?'图片状态刚刚更新。已加载最新版本，请核对后再提交。':error.message);
-    });
-    if(accepted){
-      notice.info({content:selected.name+'已提交生成',duration:10});
-      setEditing('');
+    setSubmitMode(mode);
+    try{
+      const accepted=await act(base+'/design',{
+        action:'redraw',redraw_mode:mode,revision:run.board.revision,image_id:selected.id,
+        image_version:mode==='edit'?editVersion:selected.version,note:note.trim(),
+      },async error=>{
+        const refreshed=error.status===409&&await refreshDesign();
+        setSubmitError(refreshed&&error.message==='图片状态已更新，请刷新后重试'
+          ?'图片状态刚刚更新。已加载最新版本，请核对后再提交。':error.message);
+      });
+      if(accepted){
+        notice.info({content:selected.name+(mode==='edit'?'已提交图片编辑':'已提交生成'),duration:10});
+        setEditing('');
+      }
+    }finally{
+      setSubmitMode(null);
     }
   }
   return <>{noticeContext}{redrawAsset&&showRedraw&&redrawStates[redraw.state]&&<Alert className="asset-redraw-notice" showIcon
     type={redraw.state==='completed'?'success':redraw.state==='failed'?'error':
       ['stopping','uncertain'].includes(redraw.state)?'warning':'info'}
-    title={<span role="status">{redraw.name} · {redrawStates[redraw.state]}</span>}
+    title={<span role="status">{redraw.name} · {redraw.mode==='edit'&&redraw.state==='running'?'正在编辑图片':
+      redraw.mode==='edit'&&redraw.state==='failed'?'图片编辑失败':redrawStates[redraw.state]}</span>}
     description={redraw.state==='waiting_base'?(photoApprovalStep(redrawAsset,run.board.images)||undefined):
       queuedIds.length?`另有 ${queuedIds.length} 张排队等待转绘。`:redraw.state==='completed'?'新图已保存，等待核准。':undefined}
     action={<Button size="small" onClick={locateRedraw}>定位资产</Button>}/>}
@@ -220,10 +263,6 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     const character=item.kind==='characters';
     const design=item.localized_design?.design||item.casting_profile?.market_appearance;
     const localizedName=character&&run.character_names?.[item.parent||item.candidate||item.id];
-    const turnaround=item.design_format==='character_turnaround';
-    const designLabel=character?(turnaround?'面部特写和正、侧、背三视图':'旧版单图'):
-      item.design_format==='localized_location'?'本地化场景定稿图':
-      item.design_format==='localized_prop'?'本地化道具定稿图':'设计图';
     const origin=sources.get(item.candidate);
     const appearance=character&&!parent&&origin?.appearance;
     const sourceLabel=character&&!parent?'原片剧情证据':origin?.manual_reference?'已校正的原片截图':'原片候选截图';
@@ -232,7 +271,11 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     const photoRoles=item.photo_people?.length?
       item.refs.map(id=>run.board.images[id]).filter(role=>role&&role.status!=='approved'):[];
     const photoStep=photoApprovalStep(item,run.board.images);
-    const alternatives=item.alternative_versions||(item.previous_version?[{version:item.previous_version}]:[]);
+    const history=item.version_history||[];
+    const currentVersion=history.find(version=>version.current);
+    const candidate=currentVersion?.status==='ready'?null:
+      history.find(version=>!version.current&&version.status==='ready');
+    const primaryVersions=[currentVersion,candidate].filter(Boolean);
     const redrawState=queuedIds.includes(item.id)?'queued':activeRedrawIds.has(item.id)?
       (run.stop_requested?'stopping':run.state==='uncertain'?'uncertain':generatingIds.has(item.id)?'running':'queued'):
       item.redraw_status?.state;
@@ -248,20 +291,18 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
       {redrawState&&redrawState!=='completed'&&redrawState!=='waiting_base'&&redrawStates[redrawState]&&<Tag color={redrawColors[redrawState]}>{redrawStates[redrawState]}</Tag>}
       <div className="proof-refs"><Reference href={source} label={sourceLabel} box={item.crop} episode={episodes.get(item.episode)}/>
         {parent&&['ready','approved'].includes(parent.status)&&<Reference href={base+'/images/'+parent.version} label="基础形象参考"/>}</div>
-      {(ready||alternatives.length>0)&&<div className="proof-refs">
-        {ready&&<div className="asset-version">
-          <Reference href={base+'/images/'+item.version} label={'当前版 · '+designLabel}/>
-          {item.kind!=='shot'&&item.status==='ready'&&<Button size="small"
-            disabled={busy||!editable||(!run.board.released&&run.state!=='design')}
-            onClick={()=>approve(item)}>核准当前版</Button>}
-        </div>}
-        {alternatives.map((version,index)=><div key={version.version} className="asset-version">
-          <Reference href={base+'/images/'+version.version} label={alternatives.length===1?'备选版':index===0?'前一版':'另一版'}/>
-          {item.kind!=='shot'&&<Button size="small" disabled={busy||!editable||!!version.error}
-            loading={versionRequest===version.version} onClick={()=>activateVersion(item,version)}>核准并使用此版</Button>}
-          {version.error&&<small>{version.error}</small>}
+      {item.kind==='shot'&&ready&&<div className="proof-refs">
+        <Reference href={base+'/images/'+item.version} label="镜头构图"/>
+      </div>}
+      {primaryVersions.length>0&&<div className="asset-version-summary">
+        {primaryVersions.map(version=><div className="asset-version" key={version.version}>
+          <PreviewButton src={base+'/images/'+version.version} title={item.name+' · '+versionLabel(version)} doubleClick>
+            <ReferenceImage href={base+'/images/'+version.version} label={versionLabel(version)}/>
+            <span className="asset-version-caption"><VersionStatus version={version}/><small>{versionLabel(version)}</small></span>
+          </PreviewButton>
         </div>)}
       </div>}
+      {primaryVersions.map(version=>version.error&&<Alert key={version.version} type="warning" showIcon title={version.error}/>)}
       {versionFailure?.id===item.id&&<Alert type="error" showIcon title={versionFailure.message}/>}
       {ready&&design&&<details><summary>{character&&!parent?'目标市场形象设定':'目标市场设计方案'}</summary>
         <p>{design}</p></details>}
@@ -275,7 +316,7 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
         {role.status==='ready'&&<div className="proof-refs"><Reference href={base+'/images/'+role.version} label={role.name+'的基础形象'}/></div>}
         <Space wrap>
           {activeIds.has(role.id)?<Tag role="status">{generatingIds.has(role.id)&&run.state==='running'?'基础形象生成中':'基础形象已排队'}</Tag>:
-            role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>approve(role)}>核准{role.name}的形象</Button>:
+            role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>openVersions(role)}>管理{role.name}的版本</Button>:
             <Button size="small" disabled={busy||!canRedraw(role)} onClick={()=>openRedraw(role)}>生成{role.name}的基础形象</Button>}
         </Space>
         {role.redraw_error&&<Alert type="error" showIcon title={imageFailureTitle(role.redraw_failure,role.redraw_error)}/>}
@@ -286,25 +327,91 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
       {item.reference_changed&&<p>原片截图已更换。当前设计图来自上次生成。</p>}
       {item.redraw_error&&!waitingForRedraw&&redrawState!=='cancelled'&&<Alert type="error" showIcon title={imageFailureTitle(item.redraw_failure,item.redraw_error)}
         description={item.redraw_failure&&<ImageFailureDetails failure={item.redraw_failure}/>}/>}
-      {canGenerate&&<Button size="small" disabled={busy} onClick={()=>openRedraw(item)}>
-        {ready||item.previous_version?'重新转绘这张图':'单独生成这张图'}</Button>}
+      {(history.length>0||canGenerate)&&<div className="asset-card-actions">
+        {history.length>0&&<Button icon={<HistoryOutlined/>} onClick={()=>openVersions(item)}>
+          版本管理（{history.length}）
+        </Button>}
+        {canGenerate&&<Button icon={<PictureOutlined/>} disabled={busy} onClick={()=>openRedraw(item)}>
+          {ready||history.length?'重新转绘':'生成图片'}
+        </Button>}
+      </div>}
     </article>;
   })}</div>
     {visible.length>pageSize&&<Pagination size="small" current={currentPage} total={visible.length} pageSize={pageSize}
       showSizeChanger={false} onChange={setPage}/>}
-    <Modal open={!!editing} title={selected?.name||'重新转绘资产'} onCancel={()=>{if(!busy)setEditing('');}}
-      okText={busy?'正在提交…':'生成这张图'} cancelText="取消" confirmLoading={checking||busy}
-      okButtonProps={{disabled:!canRedraw(selected)||checking||busy}} onOk={submit}>
+    <Modal open={!!historyAsset} title={historyAsset?.name+' · 版本管理'} width={860} centered
+      styles={{body:{maxHeight:'60vh',overflowY:'auto'}}}
+      onCancel={()=>{if(!versionRequest)setHistoryId('');}}
+      footer={<div className="asset-version-actions">
+        {choice?.error&&<Alert type="warning" showIcon title={choice.error}/>}
+        {versionFailure?.id===historyId&&<Alert type="error" showIcon title={versionFailure.message}/>}
+        <div className="asset-version-toolbar">
+          {choice&&!isApproved(choice)&&<Popconfirm key={choice.version} title={'删除'+versionLabel(choice)+'？'}
+            description="删除后无法再从版本管理切回。" okText="删除" cancelText="取消" okButtonProps={{danger:true}}
+            onConfirm={()=>changeVersion('delete_version')}>
+            <Button type="text" danger aria-label="删除版本" disabled={busy||!editable} loading={versionRequest==='delete_version'}>删除</Button>
+          </Popconfirm>}
+          <Space wrap>
+            <Button disabled={busy||!choice||!canRedraw(historyAsset)} onClick={()=>{
+              openRedraw(historyAsset,choice);
+              setHistoryId('');
+            }}>以此版编辑</Button>
+            <Button type="primary" disabled={busy||!editable||!choice||isApproved(choice)||!!choice.error}
+              loading={versionRequest==='approve'||versionRequest==='activate_version'}
+              onClick={()=>changeVersion(choice.current?'approve':'activate_version')}>
+              {!choice?'核准并使用':isApproved(choice)?'当前核准版':'核准并使用 '+versionLabel(choice)}
+            </Button>
+          </Space>
+        </div>
+      </div>}>
+      {historyVersions.length===0&&<p>暂无图片版本</p>}
+      <Radio.Group className="asset-version-history" aria-label="选择图片版本" value={pickedVersion}
+        disabled={!!versionRequest} onChange={e=>setPickedVersion(e.target.value)}>
+        {pageVersions.map(version=>{
+          const label=versionLabel(version);
+          const metadata=[versionModes[version.generation_mode],version.source_number&&'基于版本 '+version.source_number,
+            version.generated_at&&new Date(version.generated_at).toLocaleString('zh-CN')].filter(Boolean);
+          return <section key={version.version} aria-label={label}
+            className={'asset-version'+(choice===version?' is-selected':'')}
+            onClick={()=>{if(!versionRequest)setPickedVersion(version.version);}}>
+            <div className="asset-version-caption"><Radio value={version.version}>{label}</Radio><VersionStatus version={version}/></div>
+            <PreviewButton src={base+'/images/'+version.version} title={label} doubleClick>
+              <ReferenceImage href={base+'/images/'+version.version} label={label}/>
+            </PreviewButton>
+            {metadata.length>0&&<small>{metadata.join(' · ')}</small>}
+            {version.note&&<p className="asset-version-note">{version.note}</p>}
+          </section>;
+        })}
+      </Radio.Group>
+      {historyVersions.length>historyPageSize&&<Pagination size="small" current={currentHistoryPage} total={historyVersions.length}
+        pageSize={historyPageSize} showSizeChanger={false} disabled={!!versionRequest} onChange={next=>{
+          setHistoryPage(next);
+          setPickedVersion(historyVersions[(next-1)*historyPageSize].version);
+        }}/>}
+    </Modal>
+    <Modal open={!!editing} title={selected?.name||'重新转绘资产'} onCancel={()=>{if(!busy&&!submitMode)setEditing('');}}
+      okText={selected&&(isReady(selected)||selected.previous_version)?'重新生成':'生成'} cancelText="取消"
+      confirmLoading={submitMode==='regenerate'} cancelButtonProps={{disabled:busy||!!submitMode}}
+      okButtonProps={{disabled:!canRedraw(selected)||checking||busy||!!submitMode}} onOk={()=>submit(editOnly?'edit':'regenerate')}
+      footer={(_, {CancelBtn, OkBtn})=><Space wrap>
+        <CancelBtn/>
+        {selected?.kind!=='shot'&&selected&&<Button type={editOnly?'primary':'default'} loading={submitMode==='edit'}
+          disabled={!canEditSource||!note.trim()||checking||busy||!!submitMode} onClick={()=>submit('edit')}>图片编辑</Button>}
+        {!editOnly&&<OkBtn/>}
+      </Space>}>
       <p>目标市场与语言 · {marketLabel(run)}</p>
       {submitError&&<Alert type="error" showIcon title="生成请求未获确认" description={submitError}/>}
-      {!selected&&<Alert type="warning" showIcon title="这张图已更新，请关闭后重新选择资产。"/>}
-      {casting&&<p>根据目标市场与剧情文字重新设计角色形象。</p>}
+      {(!selected||editVersion&&!editSource)&&<Alert type="warning" showIcon title="底图已更新，请关闭后重新选择图片。"/>}
+      {editSource&&<div className="proof-refs">
+        <Reference href={base+'/images/'+editSource.version} label={versionLabel(editSource)+' · 图片编辑底图'}/>
+      </div>}
+      {!editOnly&&casting&&<p>「重新生成」会根据目标市场与剧情文字重新设计角色形象。</p>}
       {casting&&images.some(i=>i.parent===selected.id)&&<p>新基础形象核准后，关联造型需要重新出图。</p>}
-      <label className="brief-label">修改要求（选填）
+      <label className="brief-label">修改要求
         <Input.TextArea maxLength={160} value={note} placeholder={casting?
           '可指定目标市场的人物设定、脸型、发型或年龄感':'描述目标市场的造型、材质或细节'} onChange={e=>setNote(e.target.value)}/>
       </label>
-      <p>留空时使用项目当前的转绘要求。</p>
+      <p>「图片编辑」依据所选底图修改，需填写修改要求。{!editOnly&&'「重新生成」沿用项目的转绘规则，修改要求可留空。'}</p>
       {run.board.released&&<p>已有分镜、提示词和视频版本会保留。核准新图后可用于后续生成。</p>}
       <p>本次只提交这张图，按图片模型账户计费。</p>
     </Modal>

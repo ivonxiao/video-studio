@@ -2348,9 +2348,9 @@ def production_router(store,manager=None):
             if run.get("agent"):
                 phase=run["agent"]["phase"]
                 phases={"art","identities","production","delivery","completed"}
-                storyboard.require(phase in phases and body.action in {"approve","activate_version","redraw","redraw_all","redraw_selected"},
+                storyboard.require(phase in phases and body.action in {"approve","activate_version","delete_version","redraw","redraw_all","redraw_selected"},
                                    "Agent 已接手此版本，请从 Agent 计划确认归属、定稿或交付")
-            if body.action in {"activate_version","redraw","redraw_all","redraw_selected"}:
+            if body.action in {"activate_version","delete_version","redraw","redraw_all","redraw_selected"}:
                 storyboard.require(not conn.execute("SELECT 1 FROM production_stop_requests WHERE run_id=?",
                                                     (run["id"],)).fetchone(),"当前正在中止制作")
                 storyboard.require(not video_work.manual(run),"请先完成当前分段视频任务")
@@ -2381,7 +2381,7 @@ def production_router(store,manager=None):
         requested=str(version)
         item = next((i for i in (run.get("board") or {}).get("images", {}).values()
                      if (i["version"]==requested and i["status"] in {"ready","approved"}) or
-                     any(entry["version"]==requested for entry in storyboard.retained_versions(i))), None)
+                     any(entry["version"]==requested for entry in storyboard.asset_version_entries(i))), None)
         if not item:
             raise HTTPException(404, "找不到此设计图")
         file=storyboard.image_file(manager.root / str(run_id), {"version":requested})

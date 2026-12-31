@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from pydantic import Field
 
-from . import asset_discovery, currency, localized_art, photo_props, production_restart, story_context
+from . import asset_discovery, currency, localized_art, photo_props, production_restart, render_media, story_context
 from .brand_design import brand_guide
 from .casting_context import casting_cues, casting_sex, scene_context, subject_context, without_clothing_colors
 from .domain import StrictModel
@@ -22,7 +22,8 @@ LOCALIZED_LOCATION = "localized_location"
 LOCALIZED_PROP = "localized_prop"
 ASSET_VERSION_FIELDS = (
     "design_format","casting_mode","casting_profile","localized_design","currency_conversions","redraw_note",
-    "refs","reference_versions","photo_people","photo_composition","photo_evidence",
+    "refs","reference_versions","photo_people","photo_composition","photo_evidence","edited_from_version",
+    "generated_at","generation_mode",
 )
 WHITE_BACKGROUND = (
     "Use a uniform solid pure white (#FFFFFF) background across the entire canvas behind the subject, "
@@ -101,7 +102,8 @@ class DesignEdit(StrictModel):
     candidates: list[CandidateChoice] = Field(default_factory=list)
     revision: int = Field(ge=0)
     reset_downstream: bool = False
-    action: Literal["asset", "shot", "approve", "activate_version", "redraw", "redraw_all", "redraw_selected", "release","candidates"]
+    action: Literal["asset", "shot", "approve", "activate_version", "delete_version", "redraw", "redraw_all", "redraw_selected", "release","candidates"]
+    redraw_mode: Literal["regenerate", "edit"] = "regenerate"
     kind: Literal["characters", "settings", "props"] | None = None
     name: str = Field(default="", max_length=64)
     note: str = Field(default="", max_length=160)
@@ -134,27 +136,50 @@ def asset_task(asset, source, status):
                 crop=source["box"],parent=parent,refs=[parent] if parent else [],status=status)
 
 
-def retained_versions(item):
+def asset_version_entries(item):
     versions=item.get("asset_versions",[])
     previous=item.get("previous_version")
-    if previous and len(versions)<2 and all(entry["version"]!=previous for entry in versions):
+    if previous and all(entry["version"]!=previous for entry in versions):
         return [*versions,{"version":previous}]
     return versions
+
+
+def retained_versions(item):
+    return [entry for entry in asset_version_entries(item) if not entry.get("deleted")]
+
+
+def asset_version_snapshot(item, *, approved_refs=None):
+    snapshot=dict(version=item["version"],**deepcopy({field:item[field] for field in ASSET_VERSION_FIELDS if field in item}))
+    if approved_refs is not None and item.get("refs") and "reference_versions" not in snapshot:
+        snapshot["reference_versions"]=approved_refs
+    return snapshot
 
 
 def remember_current_version(item, *, approved_refs=None):
     if item["kind"]=="shot" or item["status"] not in {"ready","approved"}:
         return
-    current=item["version"]
-    snapshot=dict(version=current,**deepcopy({field:item[field] for field in ASSET_VERSION_FIELDS if field in item}))
-    if approved_refs is not None and item.get("refs") and "reference_versions" not in snapshot:
-        snapshot["reference_versions"]=approved_refs
-    alternatives=[entry for entry in retained_versions(item) if entry["version"]!=current]
-    item["asset_versions"]=[snapshot,*alternatives[:1]]
-    if alternatives:
-        item["previous_version"]=alternatives[0]["version"]
+    snapshot=asset_version_snapshot(item,approved_refs=approved_refs)
+    versions=asset_version_entries(item)
+    saved=next((entry for entry in versions if entry["version"]==item["version"]),None)
+    if item["status"]=="approved" or (saved and saved.get("approved")):
+        snapshot["approved"]=True
+    item["asset_versions"]=([snapshot if entry is saved else entry for entry in versions]
+                            if saved else [snapshot,*versions])
+    sync_previous_version(item)
+
+
+def sync_previous_version(item):
+    alternative=next((entry for entry in retained_versions(item) if entry["version"]!=item["version"]),None)
+    if alternative:
+        item["previous_version"]=alternative["version"]
     else:
         item.pop("previous_version",None)
+
+
+def select_asset_edit_source(item, version_id):
+    if version_id==item.get("version") and item["status"] in {"ready","approved"}:
+        return asset_version_snapshot(item)
+    return next((entry for entry in retained_versions(item) if entry["version"]==version_id),None)
 
 
 def version_dependency_error(item, version, images):
@@ -174,6 +199,12 @@ def version_dependency_error(item, version, images):
     return None
 
 
+def clear_asset_render(item):
+    fields=set(ASSET_VERSION_FIELDS)-{"refs"}
+    for field in fields|{"reference_changed","image_task","redraw_status","redraw_error","redraw_failure","provider_asset"}:
+        item.pop(field,None)
+
+
 def activate_asset_version(run, item, version_id, folder):
     board=run["board"]
     require(item and item["kind"]!="shot" and not item.get("submitting"),"当前资产无法切换版本")
@@ -185,10 +216,9 @@ def activate_asset_version(run, item, version_id, folder):
     require(file.is_file() and file.stat().st_size>0,"该版设计图文件缺失，请重新生成")
     # Freeze the version being replaced before restoring the selected version's render metadata.
     remember_current_version(item)
-    for field in (*ASSET_VERSION_FIELDS,"reference_changed","image_task","redraw_status","redraw_error","redraw_failure"):
-        item.pop(field,None)
-    item.update(deepcopy(version),status="approved")
-    item.pop("provider_asset",None)
+    clear_asset_render(item)
+    item.update({field:deepcopy(version[field]) for field in ASSET_VERSION_FIELDS if field in version},
+                version=version_id,status="approved")
     item.setdefault("refs",[])
     remember_current_version(item)
     invalidate_image_dependents(run,item)
@@ -196,6 +226,23 @@ def activate_asset_version(run, item, version_id, folder):
             asset["status"]=="waiting_base" for asset in board["images"].values()):
         run["agent"]["phase"]="art"
     run["last_redraw_image"]=item["id"]
+
+
+def delete_asset_version(run, item, version_id):
+    require(item and item["kind"]!="shot" and not item.get("submitting"),"当前资产无法删除版本")
+    active=item["version"]==version_id
+    require(not active or item["status"]!="approved","请先切换核准版，再删除此版本")
+    if active:
+        remember_current_version(item)
+    version=next((entry for entry in retained_versions(item) if entry["version"]==version_id),None)
+    require(version,"此版本已删除或不可用")
+    # Keep the file and version identifier available to existing production records.
+    item["asset_versions"]=[dict(entry,deleted=True) if entry is version else entry
+                            for entry in asset_version_entries(item)]
+    if active:
+        clear_asset_render(item)
+        item.update(status="pending",version=str(uuid4()))
+    sync_previous_version(item)
 
 
 def edit(run, body, *, folder=None):
@@ -209,15 +256,17 @@ def edit(run, body, *, folder=None):
         board["released"]=False
         run["agent"]["phase"]="art"
         run.update(state="design",note="",missing=[])
-    states = {"design","failed","needs_services","cancelled"} if redrawing or body.action=="activate_version" else {"design"}
-    if board and board.get("released") and body.action in {"redraw","approve","activate_version"} and production_restart.idle(run):
+    version_action=body.action in {"activate_version","delete_version"}
+    states = {"design","failed","needs_services","cancelled"} if redrawing or version_action else {"design"}
+    if board and board.get("released") and (version_action or body.action in {"redraw","approve"}) and production_restart.idle(run):
         states.add(run["state"])
     if body.action=="redraw" and (run.get("image_redraw") or run.get("asset_image_batch")):
         states.update({"queued","running"})
     version_matches=False
     if board and body.action=="redraw" and body.image_version:
         item=board["images"].get(str(body.image_id),{})
-        version_matches=item.get("version")==str(body.image_version)
+        version_matches=(bool(item and select_asset_edit_source(item,str(body.image_version)))
+                         if body.redraw_mode=="edit" else item.get("version")==str(body.image_version))
         require(version_matches,"这张图已更新，请刷新后重试")
     require(board and run["state"] in states and (version_matches or board["revision"]==body.revision),
             "图片状态已更新，请刷新后重试")
@@ -257,8 +306,11 @@ def edit(run, body, *, folder=None):
         if board["released"] and item["status"]=="ready" and item.get("redraw_status",{}).get("state")=="completed":
             invalidate_image_dependents(run,item)
         item["status"] = "approved"
+        remember_current_version(item)
     elif action == "activate_version":
         activate_asset_version(run,images.get(str(body.image_id)),str(body.image_version),folder)
+    elif action == "delete_version":
+        delete_asset_version(run,images.get(str(body.image_id)),str(body.image_version))
     elif action in {"redraw_all","redraw_selected"}:
         assets=[item for item in images.values() if item["kind"] in {"characters","settings","props"}]
         require(assets and run.get("agent",{}).get("phase") in {"identities","art"} and not board["released"],
@@ -293,15 +345,16 @@ def edit(run, body, *, folder=None):
                 item["previous_version"]=item["version"]
             for field in ("image_task","provider_asset","identity_reference","reference_changed","design_format",
                           "casting_mode","redraw_note","redraw_status","design_rejections","design_feedback","redraw_error","redraw_failure",
-                          "currency_conversions","reference_versions"):
+                          "currency_conversions","reference_versions","generated_at","edited_from_version"):
                 item.pop(field,None)
-            item.update(version=str(uuid4()),status="waiting_base" if item["id"] in waiting else "pending")
+            item.update(version=str(uuid4()),generation_mode="regenerate",
+                        status="waiting_base" if item["id"] in waiting else "pending")
         run.pop("last_redraw_image",None)
         run["agent"]["phase"]="identities" if any(item["status"]=="waiting_base" for item in assets) else "art"
         run.update(state="queued",missing=[],note="")
     elif action == "redraw":
         appending=bool(run.get("image_redraw") or run.get("asset_image_batch") and run["state"] in {"queued","running"})
-        queue_redraw(run,board,body)
+        queue_redraw(run,board,body,folder=folder)
         if appending:
             return
     else:
@@ -330,7 +383,7 @@ def edit(run, body, *, folder=None):
     board["revision"] += 1
 
 
-def queue_redraw(run, board, body):
+def queue_redraw(run, board, body, *, folder=None):
     images=board["images"]
     item=images.get(str(body.image_id))
     require(not board["released"] or (item and item["kind"]!="shot"),"请选择要重新转绘的资产定稿")
@@ -339,6 +392,14 @@ def queue_redraw(run, board, body):
         available.add("waiting_base")
     require(item and item["status"] in available and not item.get("submitting"),
             "这张图尚未就绪，请先核准对应角色或核对图片任务")
+    editing = body.redraw_mode == "edit"
+    note = body.note.strip()
+    if editing:
+        require(item["kind"]!="shot","请先生成可编辑的资产定稿")
+        source=select_asset_edit_source(item,str(body.image_version))
+        require(source,"请刷新并选择要编辑的图片版本")
+        require(note,"请填写图片修改要求")
+        require(folder is not None and image_file(folder,source).is_file(),"编辑底图文件缺失，请重新选择图片")
     for ref in item["refs"]:
         require(images[ref]["status"]=="approved","请先核准所引用的定稿")
     for ep in run["episodes"] if not board["released"] else ():
@@ -349,15 +410,29 @@ def queue_redraw(run, board, body):
                     "已有片段引用此图，请从成片复核进入返工")
     candidate={k:v for k,v in item.items()
                if k not in {"provider_asset","image_task","design_format","casting_mode","identity_reference",
-                            "redraw_error","redraw_failure","redraw_status","design_rejections","design_feedback"}}
+                            "redraw_error","redraw_failure","redraw_status","design_rejections","design_feedback",
+                            "edited_from_version","generated_at"}}
     if item["status"] in {"ready","approved"}:
         # The previous active version stays selectable even if the queued request fails.
         remember_current_version(item,approved_refs={ref:images[ref]["version"] for ref in item["refs"]})
         if "asset_versions" in item:
             candidate["asset_versions"]=item["asset_versions"]
         candidate["previous_version"]=item["version"]
-    candidate.update(status="pending",version=str(uuid4()),redraw_note=body.note.strip())
-    candidate.pop("reference_versions",None)
+    candidate.update(status="pending",version=str(uuid4()),redraw_note=note,generation_mode=body.redraw_mode)
+    if editing:
+        # Freeze the exact version the user saw, independent of the current selection at execution time.
+        candidate["edit_source_version"] = str(body.image_version)
+        for field in ASSET_VERSION_FIELDS:
+            if field not in {"redraw_note","generated_at","generation_mode","edited_from_version","refs"}:
+                candidate.pop(field,None)
+                if field in source:
+                    candidate[field]=source[field]
+        candidate["refs"]=source.get("refs",item["refs"])
+        require(not any(ref not in images for ref in candidate["refs"]),"这张底图关联的资产已不可用")
+        candidate.setdefault("reference_versions",{ref:images[ref]["version"] for ref in candidate["refs"]}
+                             if source["version"]==item["version"] else {})
+    else:
+        candidate.pop("reference_versions",None)
     batch_running=run.get("asset_image_batch") and run["state"] in {"queued","running"}
     if run.get("image_redraw") or batch_running:
         tasks=[*redraw_items(run),*run.get("redraw_queue",[])]
@@ -365,7 +440,7 @@ def queue_redraw(run, board, body):
             take=set(run.get("redraw_batch_ids",[]))
             tasks.extend(a for a in images.values() if a["status"]=="pending" and (not take or a["id"] in take))
         require(all(task["id"]!=item["id"] for task in tasks),"这张图已经提交转绘")
-        require(all(task["id"] not in item["refs"] and item["id"] not in task["refs"] for task in tasks),
+        require(all(task["id"] not in candidate["refs"] and item["id"] not in task["refs"] for task in tasks),
                 "关联定稿正在转绘，请在核准后提交")
         run.setdefault("redraw_queue",[]).append(candidate)
         return
@@ -391,10 +466,15 @@ def redraw_items(run):
 def finish_redraw_item(run,item,error=None,failure=None,*,cancelled=False):
     board=run["board"]
     images=board["images"]
+    current=images[item["id"]]
     if error:
-        images[item["id"]]["redraw_error"]=error
+        current["redraw_error"]=error
         if failure:
-            images[item["id"]]["redraw_failure"]=failure
+            current["redraw_failure"]=failure
+    elif item["kind"]!="shot" and current["status"]=="approved" and item["status"]=="ready":
+        remember_current_version(item)
+        current["asset_versions"]=item["asset_versions"]
+        sync_previous_version(current)
     else:
         images[item["id"]]=item
         if not board["released"]:
@@ -402,6 +482,8 @@ def finish_redraw_item(run,item,error=None,failure=None,*,cancelled=False):
     delayed=item["status"]=="waiting_base"
     status="cancelled" if cancelled else "failed" if error else "waiting_base" if delayed else "completed"
     images[item["id"]]["redraw_status"]=dict(state=status,finished_at=datetime.now(timezone.utc).isoformat())
+    if item.pop("edit_source_version", None):
+        images[item["id"]]["redraw_status"]["mode"] = "edit"
     run["last_redraw_image"]=item["id"]
     board["revision"]+=1
     return delayed
@@ -431,8 +513,10 @@ def invalidate_image_dependents(run,item):
             if other["status"] in {"ready","approved"}:
                 remember_current_version(other)
                 other["previous_version"]=other["version"]
-            other.update(status="pending" if board["released"] else "waiting_base",version=str(uuid4()))
-            for field in ("image_task","provider_asset","reference_versions","redraw_error","redraw_failure","redraw_status"):
+            other.update(status="pending" if board["released"] else "waiting_base",
+                         version=str(uuid4()),generation_mode="regenerate")
+            for field in ("image_task","provider_asset","reference_versions","redraw_error","redraw_failure","redraw_status",
+                          "generated_at","edited_from_version"):
                 other.pop(field,None)
             if not board["released"]:
                 run["agent"]["phase"]="identities"
@@ -443,7 +527,10 @@ def invalidate_image_dependents(run,item):
 def redraw_status(run, *, stop_requested=False):
     if redraw := run.get("image_redraw"):
         item=redraw["item"]
-        return dict(image_id=item["id"],name=item["name"],state="stopping" if stop_requested else run["state"])
+        status = dict(image_id=item["id"],name=item["name"],state="stopping" if stop_requested else run["state"])
+        if item.get("edit_source_version"):
+            status["mode"] = "edit"
+        return status
     images=(run.get("board") or {}).get("images",{})
     item=images.get(run.get("last_redraw_image"))
     if item and item.get("redraw_status"):
@@ -477,6 +564,25 @@ def ref_sheet(paths, target):
     return target
 
 
+def generate_image_edit(manager, run, folder, services, item, raw):
+    source = image_file(folder, {"version": item["edit_source_version"]})
+    if not source.is_file():
+        raise ServiceFailure("编辑底图文件缺失，请重新选择资产版本。")
+    try:
+        streams = render_media.probe(source, "-select_streams", "v:0", "-show_entries", "stream=width,height")["streams"]
+        size = (streams[0]["width"], streams[0]["height"])
+    except (ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        raise ServiceFailure("无法读取编辑底图的尺寸，请核对当前图片。") from exc
+    prompt = (
+        "Edit reference image 1 in place. Apply only the changes specified below. Preserve all other "
+        "visual details, including the composition, aspect ratio, layout, lighting, style, character identity, "
+        "wardrobe, background and visible lettering. Where the image shows multiple views of the same subject, "
+        "apply each requested change consistently across the applicable views. Return the complete edited image."
+        f"\nRequested changes: {item['redraw_note']}"
+    )
+    manager.submit_once(run,item,"image_task",lambda: services.image(source,None,prompt,size,raw) or item["version"])
+
+
 def generate(manager, run, folder, services, item):
     from .llm_usage import check_run_active
     check_run_active()
@@ -488,7 +594,16 @@ def generate(manager, run, folder, services, item):
     if item.get("identity_reference") and raw.exists():
         raise ServiceFailure("这张旧任务使用了上一版脸部参考，请重新提交选角。")
     item.pop("identity_reference",None)
+    if item.get("edit_source_version") and not raw.exists():
+        try:
+            generate_image_edit(manager,run,folder,services,item,raw)
+        except ImageRejected as exc:
+            exc.diagnostic.update(asset_id=item["id"],asset_name=item["name"])
+            raise
     if not raw.exists():
+        if item.get("edit_source_version"):
+            raise ServiceFailure("图片服务未返回可用的编辑结果。")
+        item.pop("edited_from_version",None)
         character=item["kind"]=="characters"
         fresh_cast=character and not item.get("parent")
         prop=item["kind"]=="props"
@@ -664,9 +779,12 @@ def generate(manager, run, folder, services, item):
     for key in ("submitting","reference_changed","design_rejections","design_feedback","redraw_error"):
         item.pop(key,None)
     item["status"]="ready"
+    if original := item.get("edit_source_version"):
+        item["edited_from_version"] = original
     if item["kind"]=="shot":
         item.pop("previous_version",None)
     else:
+        item.setdefault("generated_at",datetime.now(timezone.utc).isoformat())
         remember_current_version(item)
     if item.get("redraw_status",{}).get("state")=="waiting_base":
         item["redraw_status"]=dict(state="completed",finished_at=datetime.now(timezone.utc).isoformat())
@@ -681,7 +799,26 @@ def public(board):
         image={name:value for name,value in item.items() if name not in {"image_task","submitting","asset_versions","provider_asset"}}
         image["is_photo"]=photo_props.is_photo(item)
         if item.get("kind")!="shot":
-            image["alternative_versions"]=[dict(version=entry["version"],error=version_dependency_error(item,entry,board["images"]))
-                                           for entry in retained_versions(item) if entry["version"]!=item.get("version")]
+            entries=asset_version_entries(item)
+            if item["status"] in {"ready","approved"} and not any(entry["version"]==item["version"] for entry in entries):
+                entries=[asset_version_snapshot(item),*entries]
+            numbers={entry["version"]:len(entries)-index for index,entry in enumerate(entries)}
+            versions=[]
+            for entry in entries:
+                if entry.get("deleted"):
+                    continue
+                version=entry["version"]
+                active=version==item["version"]
+                versions.append(dict(
+                    version=version,number=numbers[version],generated_at=entry.get("generated_at"),
+                    generation_mode=entry.get("generation_mode"),note=entry.get("redraw_note"),
+                    source_number=numbers.get(entry.get("edited_from_version")),
+                    status=item["status"] if active else
+                    "ready" if entry.get("generation_mode") and not entry.get("approved") else "history",
+                    current=active,error=None if active else
+                    version_dependency_error(item,entry,board["images"]),
+                ))
+            image["version_history"]=versions
+            image["alternative_versions"]=[entry for entry in versions if not entry["current"]]
         images[key]=image
     return {**board,"images":images}

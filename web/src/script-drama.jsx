@@ -549,7 +549,10 @@ function Project({id,episodeRoute,view,request,openModel}) {
   }
   async function saveAsset(id,values,operation='prompt'){
     const result=await submit('asset-prompt',base+'/assets/'+id+'/'+operation,operation==='prompt'?'PUT':'POST',values);
-    if(operation==='outfits'){
+    if(operation==='versions'){
+      const resultText={edit:'已加入图片编辑队列',activate:'已核准并使用此版',delete:'已删除该版本'};
+      saved(result.assets.find(asset=>asset.id===id).name+' · '+resultText[values.action]);
+    }else if(operation==='outfits'){
       setAssetEpisode(values.shots[0][0]);
       saved('已添加造型「'+values.name+'」，应用到 '+values.shots.length+' 段');
     }else{
@@ -728,8 +731,7 @@ function Project({id,episodeRoute,view,request,openModel}) {
       <details className="drama-asset-guide"><summary>参考图规范</summary>
         <p>角色使用白底四视图，包含正脸特写、全身正面、侧面和背面。服装造型沿用已核准的基础形象。场景使用无人物的宽幅空景，道具独立展示完整物件。</p>
       </details>
-      <AssetGallery episode={selectedEpisode} review={gallery} base={base} run={run} onSave={saveAsset} allow={allowAssetActions} busy={Boolean(busy)}
-        onConfirm={(asset_id,image_revision)=>change('confirm-assets',{...galleryScope,asset_id,image_revision})}/>
+      <AssetGallery episode={selectedEpisode} review={gallery} base={base} run={run} onSave={saveAsset} allow={allowAssetActions} busy={Boolean(busy)}/>
     </section> : busy!=='tracks' && (storyboard || episodeRoute) && <section className="drama-section drama-board">
       <div className="drama-board-head">
         <div><h2>{episodeRoute?'镜头时间线':'分集分镜'}</h2><p>{countShots(episode.shots)} 个镜头{episode.arranged_family?' · '+episode.shots.length+' 个生成段':''}
@@ -795,8 +797,7 @@ function Project({id,episodeRoute,view,request,openModel}) {
       {checking ? <>
         <p aria-live="polite">{proposed.cleared?'资产已核对，可返回工作台选择生成范围。':approvalSummary(proposed)}</p>
         {proposed.assets.length>0 && <AssetGallery key="scope-assets" compact review={proposed} base={base}
-          run={run} onSave={saveAsset} allow={allowAssetActions} busy={Boolean(busy)}
-          onConfirm={(asset_id,image_revision)=>change('confirm-assets',{episode:confirmation.episode,shot:confirmation.shot,asset_id,image_revision})}/>}
+          run={run} onSave={saveAsset} allow={allowAssetActions} busy={Boolean(busy)}/>}
         {proposed.empty>0 && <Alert className="studio-notice" type="info" showIcon
           title={proposed.empty+' 个镜头没有绑定参考资产，请核对分镜后确认'}
           description={<ul>{proposed.unbound.filter(shot=>!shot.no_reference_confirmed).map((shot,i)=>

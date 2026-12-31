@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Checkbox,Input,Modal,Pagination,Popconfirm,Radio,Segmented,Space,Tag,message} from 'antd';
+import {Alert,Button,Checkbox,Input,Modal,Pagination,Segmented,Space,Tag,message} from 'antd';
 import {HistoryOutlined,PictureOutlined} from '@ant-design/icons';
+import {AssetVersionModal, VersionStatus, versionLabel} from './asset-version-modal.jsx';
 import {PreviewButton} from './image-preview.jsx';
 import {marketLabel} from './market.js';
 import {ImageFailureDetails,imageFailureTitle} from './image-failure.jsx';
@@ -16,14 +17,6 @@ const redrawColors={queued:'processing',running:'processing',stopping:'warning',
   waiting_base:'warning',completed:'success',failed:'error',cancelled:'default'};
 const isReady=item=>['approved','ready'].includes(item.status);
 const category=item=>item.parent?'looks':item.kind;
-const versionModes={edit:'图片编辑',regenerate:'重新生成'};
-const versionLabel=version=>'版本 '+version.number;
-const isApproved=version=>version.current&&version.status==='approved';
-function VersionStatus({version}){
-  if(isApproved(version))return <Tag color="green">当前核准版</Tag>;
-  if(version.status==='ready')return <Tag color="gold">待核准</Tag>;
-  return <Tag>历史版本</Tag>;
-}
 export function ReferenceImage({href,label,box,episode}){
   if(!box||!episode?.width||!episode?.height)return <img loading="lazy" alt={label} src={href}/>;
   const {width,height}=episode;
@@ -53,12 +46,8 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     .filter(item=>category(item)===category(initial)).findIndex(item=>item.id===initial.id)/pageSize)+1:1);
   const [checking,setChecking]=useState(false);
   const [submitError,setSubmitError]=useState('');
-  const [versionRequest,setVersionRequest]=useState(null);
   const [historyId,setHistoryId]=useState('');
-  const [historyPage,setHistoryPage]=useState(1);
-  const [pickedVersion,setPickedVersion]=useState(null);
   const [editOnly,setEditOnly]=useState(false);
-  const [versionFailure,setVersionFailure]=useState(null);
   const [focusAsset,setFocusAsset]=useState(initial?.id||'');
   const [notice,noticeContext]=message.useMessage();
   const base=path+'/'+run.id;
@@ -103,12 +92,6 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
   const editSource=selected?.version_history?.find(version=>version.version===editVersion);
   const canEditSource=selected?.kind!=='shot'&&canRedraw(selected)&&Boolean(editSource);
   const historyAsset=run.board.images[historyId];
-  const historyVersions=historyAsset?.version_history||[];
-  const historyPageSize=12;
-  const currentHistoryPage=Math.min(historyPage,Math.max(1,Math.ceil(historyVersions.length/historyPageSize)));
-  const pageStart=(currentHistoryPage-1)*historyPageSize;
-  const pageVersions=historyVersions.slice(pageStart,pageStart+historyPageSize);
-  const choice=pageVersions.find(version=>version.version===pickedVersion);
   const redraw=run.image_redraw_status;
   const recentRedraw=useRecentResult(redraw?.finished_at);
   const showRedraw=redraw&&(redraw.state!=='completed'||recentRedraw);
@@ -151,33 +134,17 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
     setSubmitError('');
   }
 
-  function openVersions(item){
-    setHistoryId(item.id);
-    setHistoryPage(1);
-    setPickedVersion(item.version_history[0]?.version);
-    setVersionFailure(null);
-  }
-
-  async function changeVersion(action){
-    if(!choice||busy||!editable||versionRequest)return;
-    setVersionFailure(null);
-    setVersionRequest(action);
-    try {
-      const accepted=await act(base+'/design',{action,revision:run.board.revision,
-        image_id:historyAsset.id,image_version:choice.version},async error=>{
-        if(error.status===409)await refreshDesign();
-        setVersionFailure({id:historyAsset.id,message:error.message});
-      });
-      if(accepted){
-        const deleted=action==='delete_version';
-        const result=deleted?'已删除':'已核准并使用';
-        notice.success({content:historyAsset.name+' · '+versionLabel(choice)+result,duration:10});
-        if(deleted)setPickedVersion(null);
-        else setHistoryId('');
-      }
-    } finally {
-      setVersionRequest(null);
-    }
+  async function changeVersion(choice,operation){
+    const action=operation==='delete'?'delete_version':choice.current?'approve':'activate_version';
+    let failure;
+    const accepted=await act(base+'/design',{action,revision:run.board.revision,
+      image_id:historyAsset.id,image_version:choice.version},async error=>{
+      if(error.status===409)await refreshDesign();
+      failure=error;
+    });
+    if(!accepted)throw failure||new Error('版本操作失败，请刷新后重试');
+    const result=operation==='delete'?'已删除':'已核准并使用';
+    notice.success({content:historyAsset.name+' · '+versionLabel(choice)+result,duration:10});
   }
 
   async function submit(mode){
@@ -303,7 +270,6 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
         </div>)}
       </div>}
       {primaryVersions.map(version=>version.error&&<Alert key={version.version} type="warning" showIcon title={version.error}/>)}
-      {versionFailure?.id===item.id&&<Alert type="error" showIcon title={versionFailure.message}/>}
       {ready&&design&&<details><summary>{character&&!parent?'目标市场形象设定':'目标市场设计方案'}</summary>
         <p>{design}</p></details>}
       {item.photo_people?.some(person=>person.life_stage)&&<p>照片中的年龄段 · {item.photo_people
@@ -316,7 +282,7 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
         {role.status==='ready'&&<div className="proof-refs"><Reference href={base+'/images/'+role.version} label={role.name+'的基础形象'}/></div>}
         <Space wrap>
           {activeIds.has(role.id)?<Tag role="status">{generatingIds.has(role.id)&&run.state==='running'?'基础形象生成中':'基础形象已排队'}</Tag>:
-            role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>openVersions(role)}>管理{role.name}的版本</Button>:
+            role.status==='ready'?<Button size="small" disabled={busy||!editable} onClick={()=>setHistoryId(role.id)}>管理{role.name}的版本</Button>:
             <Button size="small" disabled={busy||!canRedraw(role)} onClick={()=>openRedraw(role)}>生成{role.name}的基础形象</Button>}
         </Space>
         {role.redraw_error&&<Alert type="error" showIcon title={imageFailureTitle(role.redraw_failure,role.redraw_error)}/>}
@@ -328,7 +294,7 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
       {item.redraw_error&&!waitingForRedraw&&redrawState!=='cancelled'&&<Alert type="error" showIcon title={imageFailureTitle(item.redraw_failure,item.redraw_error)}
         description={item.redraw_failure&&<ImageFailureDetails failure={item.redraw_failure}/>}/>}
       {(history.length>0||canGenerate)&&<div className="asset-card-actions">
-        {history.length>0&&<Button icon={<HistoryOutlined/>} onClick={()=>openVersions(item)}>
+        {history.length>0&&<Button icon={<HistoryOutlined/>} onClick={()=>setHistoryId(item.id)}>
           版本管理（{history.length}）
         </Button>}
         {canGenerate&&<Button icon={<PictureOutlined/>} disabled={busy} onClick={()=>openRedraw(item)}>
@@ -339,56 +305,10 @@ export default function Storyboard({run,path,act,busy,currentImageId,refreshDesi
   })}</div>
     {visible.length>pageSize&&<Pagination size="small" current={currentPage} total={visible.length} pageSize={pageSize}
       showSizeChanger={false} onChange={setPage}/>}
-    <Modal open={!!historyAsset} title={historyAsset?.name+' · 版本管理'} width={860} centered
-      styles={{body:{maxHeight:'60vh',overflowY:'auto'}}}
-      onCancel={()=>{if(!versionRequest)setHistoryId('');}}
-      footer={<div className="asset-version-actions">
-        {choice?.error&&<Alert type="warning" showIcon title={choice.error}/>}
-        {versionFailure?.id===historyId&&<Alert type="error" showIcon title={versionFailure.message}/>}
-        <div className="asset-version-toolbar">
-          {choice&&!isApproved(choice)&&<Popconfirm key={choice.version} title={'删除'+versionLabel(choice)+'？'}
-            description="删除后无法再从版本管理切回。" okText="删除" cancelText="取消" okButtonProps={{danger:true}}
-            onConfirm={()=>changeVersion('delete_version')}>
-            <Button type="text" danger aria-label="删除版本" disabled={busy||!editable} loading={versionRequest==='delete_version'}>删除</Button>
-          </Popconfirm>}
-          <Space wrap>
-            <Button disabled={busy||!choice||!canRedraw(historyAsset)} onClick={()=>{
-              openRedraw(historyAsset,choice);
-              setHistoryId('');
-            }}>以此版编辑</Button>
-            <Button type="primary" disabled={busy||!editable||!choice||isApproved(choice)||!!choice.error}
-              loading={versionRequest==='approve'||versionRequest==='activate_version'}
-              onClick={()=>changeVersion(choice.current?'approve':'activate_version')}>
-              {!choice?'核准并使用':isApproved(choice)?'当前核准版':'核准并使用 '+versionLabel(choice)}
-            </Button>
-          </Space>
-        </div>
-      </div>}>
-      {historyVersions.length===0&&<p>暂无图片版本</p>}
-      <Radio.Group className="asset-version-history" aria-label="选择图片版本" value={pickedVersion}
-        disabled={!!versionRequest} onChange={e=>setPickedVersion(e.target.value)}>
-        {pageVersions.map(version=>{
-          const label=versionLabel(version);
-          const metadata=[versionModes[version.generation_mode],version.source_number&&'基于版本 '+version.source_number,
-            version.generated_at&&new Date(version.generated_at).toLocaleString('zh-CN')].filter(Boolean);
-          return <section key={version.version} aria-label={label}
-            className={'asset-version'+(choice===version?' is-selected':'')}
-            onClick={()=>{if(!versionRequest)setPickedVersion(version.version);}}>
-            <div className="asset-version-caption"><Radio value={version.version}>{label}</Radio><VersionStatus version={version}/></div>
-            <PreviewButton src={base+'/images/'+version.version} title={label} doubleClick>
-              <ReferenceImage href={base+'/images/'+version.version} label={label}/>
-            </PreviewButton>
-            {metadata.length>0&&<small>{metadata.join(' · ')}</small>}
-            {version.note&&<p className="asset-version-note">{version.note}</p>}
-          </section>;
-        })}
-      </Radio.Group>
-      {historyVersions.length>historyPageSize&&<Pagination size="small" current={currentHistoryPage} total={historyVersions.length}
-        pageSize={historyPageSize} showSizeChanger={false} disabled={!!versionRequest} onChange={next=>{
-          setHistoryPage(next);
-          setPickedVersion(historyVersions[(next-1)*historyPageSize].version);
-        }}/>}
-    </Modal>
+    {historyAsset&&<AssetVersionModal asset={historyAsset} imageUrl={version=>base+'/images/'+version.version}
+      busy={busy} editable={editable} canEdit={canRedraw(historyAsset)}
+      onClose={()=>setHistoryId('')} onChange={changeVersion}
+      onEdit={version=>openRedraw(historyAsset,version)}/>}
     <Modal open={!!editing} title={selected?.name||'重新转绘资产'} onCancel={()=>{if(!busy&&!submitMode)setEditing('');}}
       okText={selected&&(isReady(selected)||selected.previous_version)?'重新生成':'生成'} cancelText="取消"
       confirmLoading={submitMode==='regenerate'} cancelButtonProps={{disabled:busy||!!submitMode}}

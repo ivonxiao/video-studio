@@ -36,6 +36,7 @@ from .script_plan import (
 from .script_prompt import actor_name, shooting_prompt
 from .script_segments import arrange_shots
 from . import script_versions as editions
+from . import script_asset_versions as artwork
 from .seedance_gateway import GatewayReference, SeedanceAssetLibrary
 from .store import NotFound
 from .video_models import VIDEO_LIMITS
@@ -130,6 +131,13 @@ class AssetPromptEdit(StrictModel):
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=6000)]
     revision: int = Field(ge=0)
     generate: bool = False
+
+
+class AssetVersionEdit(StrictModel):
+    action: Literal["edit", "activate", "delete"]
+    revision: int = Field(ge=0)
+    image_revision: int = Field(ge=0)
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=6000)] = ""
 
 
 class ShotVideoEdit(StrictModel):
@@ -235,7 +243,7 @@ class ScriptDrama:
 
     def public(self, run, stopping=False):
         result = {key: value for key, value in run.items()
-                  if key not in {"episodes", "video_tracks", "video_snapshot", "busy_image", "asset_return", "redraw_asset_id",
+                  if key not in {"episodes", "video_tracks", "video_snapshot", "busy_image", "asset_return", "redraw_asset_id", "asset_edits",
                                  "abandoned_video_tasks", "prompt_jobs", "prompt_completed", "prompt_video",
                                  "prompt_video_closed", "prompt_video_return", "prompt_video_queue",
                                  "render_queue", "render_queue_closed"}}
@@ -250,11 +258,9 @@ class ScriptDrama:
         render_queue_available = self.render_queue_available(run) and not stopping
         if run["phase"] == "render" and run["state"] in ACTIVE | {"failed", "stopped"}:
             result["render_queue"] = list(queued_video.values())
-        result["assets"] = [
-            asset if not asset.get("ready") or self.has_image(self.root / run["id"], asset)
-            else dict(asset, ready=False, approved=False)
-            for asset in run["assets"]
-        ]
+        by_id = {asset["id"]: asset for asset in run["assets"]}
+        result["assets"] = [artwork.public_asset(self.root / run["id"], asset, by_id.get(asset.get("parent")))
+                            for asset in run["assets"]]
         result["track_id"] = editions.track_id(run)
         result["tracks"] = [editions.track_info(item) for item in [run, *run.get("video_tracks", {}).values()]]
         result["asset_templates"] = {kind: self.asset_template(run, kind) for kind in ASSET_LABELS}
@@ -316,7 +322,7 @@ class ScriptDrama:
 
     @staticmethod
     def can_review_assets(run):
-        return run["phase"] == "assets" or run["state"] == "review" or (run["state"] == "cancelled" and run["phase"] != "plan") or (
+        return run["phase"] == "assets" or run["state"] in {"review", "complete"} or (run["state"] == "cancelled" and run["phase"] != "plan") or (
             run["state"] in {"failed", "stopped"} and run["phase"] == "render")
 
     def list(self):
@@ -619,6 +625,7 @@ class ScriptDrama:
         run.pop("busy_image", None)
         run.pop("redraw_asset_id", None)
         run.pop("asset_queue", None)
+        run.pop("asset_edits", None)
         run.pop("asset_total", None)
         run.pop("active_asset", None)
         run.update(state="cancelled", message="本次制作已取消，已完成的结果可以继续使用",
@@ -906,7 +913,7 @@ class ScriptDrama:
                 or any(asset.get("parent") and asset["parent"] not in ids for asset in assets)):
             raise HTTPException(409, "分镜引用的资产或基础形象不存在，请重新核对分镜")
         for asset in assets:
-            if not asset.get("approved") or not self.has_image(directory, asset):
+            if not asset.get("approved") or not artwork.available(directory, asset):
                 raise HTTPException(409, f"请先生成并确认参考图「{asset['name']}」")
         if any(not shot["references"] and not shot.get("no_reference_confirmed") for shot in shots):
             raise HTTPException(409, "所选范围有镜头未绑定资产，请先确认这些镜头无需参考图")
@@ -935,13 +942,13 @@ class ScriptDrama:
         queue = run.get("asset_queue", [])
         if live and stopping or not live and queue:
             raise HTTPException(409, "请先继续或取消原有出图队列")
-        approved = {a["id"] for a in assets if a.get("approved") and self.has_image(directory, a)}
+        approved = {a["id"] for a in assets if a.get("approved") and artwork.available(directory, a)}
         work = []
         waiting = False
         for asset in assets:
             if number is not None and number != asset["id"]:
                 continue
-            if number is None and self.has_image(directory, asset):
+            if number is None and artwork.available(directory, asset):
                 continue
             if self.asset_locked(asset, queue) or any(a.get("parent")==asset["id"] and a["id"] in queue
                                                       for a in run["assets"]):
@@ -955,6 +962,8 @@ class ScriptDrama:
         if not work:
             raise HTTPException(409, "请先核准角色基础形象，再生成服装造型" if waiting else "没有可提交的参考图")
         if not live:
+            if run["state"] == "complete":
+                run["prompt_output_available"] = True
             if run["phase"] == "render" and run["state"] in {"failed","stopped"}:
                 run["asset_return"] = run.get("render_scope", {})
             run.update(phase="assets", render_scope=scope, asset_total=0, asset_waiting=False,
@@ -995,7 +1004,7 @@ class ScriptDrama:
             self.write(conn, run)
         return self.public(run)
 
-    def edit_prompt(self, key, number, edit):
+    def edit_asset(self, key, number, edit):
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self.record(conn, key)
@@ -1008,14 +1017,19 @@ class ScriptDrama:
             if edit.revision != asset.get("revision", 0):
                 raise HTTPException(409, "资产已更新，请刷新后再修改")
             assets = run["assets"]
-            default = self.asset_template(run, asset["kind"]).replace("{description}", asset["description"])
-            old = asset.get("prompt", default)
-            if edit.prompt != old:
-                if asset.get("ready"):
-                    asset.setdefault("image_prompt", old)
-                asset.update(prompt=edit.prompt, revision=edit.revision + 1)
-            launch = edit.generate and run["state"] not in ACTIVE
-            if edit.generate:
+            if isinstance(edit, AssetVersionEdit):
+                self.change_asset_version(run, asset, edit)
+                generate = edit.action == "edit"
+            else:
+                default = self.asset_template(run, asset["kind"]).replace("{description}", asset["description"])
+                old = asset.get("prompt", default)
+                if edit.prompt != old:
+                    if asset.get("ready"):
+                        asset.setdefault("image_prompt", old)
+                    asset.update(prompt=edit.prompt, revision=edit.revision + 1)
+                generate = edit.generate
+            launch = generate and run["state"] not in ACTIVE
+            if generate:
                 self.enqueue_assets(run, assets, {}, number, row["stop_requested"])
                 if launch:
                     run.update(state="queued", finished_at=None)
@@ -1026,13 +1040,59 @@ class ScriptDrama:
             self.launch(key)
         return self.public(run, row["stop_requested"] and not launch)
 
+    def change_asset_version(self, run, asset, edit):
+        queue = run.get("asset_queue", [])
+        children = [child for child in run["assets"] if child.get("parent") == asset["id"]]
+        if self.asset_locked(asset, queue) or any(child["id"] in queue for child in children):
+            raise HTTPException(409, "该资产或关联造型正在出图")
+        entry = artwork.find(asset, edit.image_revision)
+        if entry is None:
+            raise HTTPException(409, "图片版本已变化，请刷新后重试")
+        if edit.action == "delete":
+            artwork.remove(asset, entry)
+        else:
+            directory = self.root / run["id"]
+            if not artwork.version_path(directory, asset, entry).is_file():
+                raise HTTPException(409, "图片文件缺失，请重新选择版本")
+            parent = next((a for a in run["assets"] if a["id"] == asset.get("parent")), None)
+            if error := artwork.dependency_error(entry, parent):
+                raise HTTPException(409, error)
+            if parent and not artwork.available(directory, parent):
+                raise HTTPException(409, "请先生成并核准角色基础形象")
+            if edit.action == "edit":
+                if not edit.note:
+                    raise HTTPException(422, "请填写图片修改要求")
+                run.setdefault("asset_edits", {})[str(asset["id"])] = dict(
+                    source=entry["version"], source_number=entry["number"], note=edit.note)
+                return
+            if asset.get("image_revision", 0) != entry["version"] or not asset.get("ready"):
+                self.invalidate_asset_references(run, asset, children)
+            artwork.select(asset, entry, approved=True)
+        asset["revision"] = edit.revision + 1
+
+    def invalidate_asset_references(self, run, asset, children):
+        for child in children:
+            if child.get("ready"):
+                # Bind pre-versioning outfits to the identity used to create them.
+                child["image_history"] = artwork.history(child)
+                current = artwork.find(child, child.get("image_revision", 0))
+                current.setdefault("parent_revision", asset.get("image_revision", 0))
+            child.update(ready=False, stale=True, approved=False, revision=child.get("revision", 0)+1)
+        affected = {asset["id"], *(child["id"] for child in children)}
+        for track in [run, *run.get("video_tracks", {}).values()]:
+            for ep in track["episodes"]:
+                for shot in ep["shots"]:
+                    if not (shot.get("frames") or shot.get("task")) and affected.intersection(shot["references"]):
+                        shot.pop("prompt_prepared", None)
+                        self.mark_prompt_changed(shot)
+
     def confirm_assets(self, run, shots, assets, edit):
         directory = self.root / run["id"]
-        approved = {asset["id"] for asset in assets if asset.get("approved") and self.has_image(directory, asset)}
+        approved = {asset["id"] for asset in assets if asset.get("approved") and artwork.available(directory, asset)}
         queue = set(run.get("asset_queue", []))
         ready = [asset for asset in assets if (edit.asset_id is None or asset["id"] == edit.asset_id)
                  and not self.asset_locked(asset, queue)
-                 and self.has_image(directory, asset) and (not asset.get("parent") or asset["parent"] in approved)]
+                 and artwork.available(directory, asset) and (not asset.get("parent") or asset["parent"] in approved)]
         if edit.image_revision is not None and not any(
             asset["id"] == edit.asset_id and asset.get("image_revision", 0) == edit.image_revision for asset in ready
         ):
@@ -1046,6 +1106,8 @@ class ScriptDrama:
             raise HTTPException(409, "没有可核准的参考图，请先生成参考图并核准关联角色")
         for asset in ready:
             asset["ready"] = asset["approved"] = True
+            if asset.get("image_history"):
+                artwork.find(asset, asset["image_revision"])["approved"] = True
 
     def generation_connections(self, conn, run, shots):
         base = self.production.profile(conn)
@@ -1532,7 +1594,7 @@ class ScriptDrama:
             self.require_asset_review(run, [shot], writing=True)
         except HTTPException as exc:
             raise ServiceFailure(exc.detail) from exc
-        pictures = [(f"Picture {i} · {assets[key]['kind']} · {assets[key]['name']}", self.asset_path(directory,key))
+        pictures = [(f"Picture {i} · {assets[key]['kind']} · {assets[key]['name']}", artwork.current_path(directory, assets[key]))
                     for i,key in enumerate(shot["references"],1)]
         fields = ("source","seconds","direction","dialogue")
         context = {key:shot[key] for key in fields}
@@ -1633,13 +1695,6 @@ class ScriptDrama:
         return "\n".join(filter(None, prompt))
 
     @staticmethod
-    def asset_path(directory, number):
-        return directory / f"asset-{number}.image"
-
-    def has_image(self, directory, asset):
-        return not asset.get("stale") and self.asset_path(directory, asset["id"]).is_file()
-
-    @staticmethod
     def reference_path(directory, number, revision):
         return directory / f"reference-{number}-{revision}.image"
 
@@ -1677,6 +1732,8 @@ class ScriptDrama:
                     message = "请先核准角色基础形象，再生成该角色的服装造型" if waiting else "参考图已就绪，请查看并核准"
                     if "asset_return" in run:
                         run.update(state="stopped", phase="render", render_scope=run.pop("asset_return"))
+                    elif run.pop("prompt_output_available", False):
+                        run.update(state="complete", phase="render")
                     else:
                         run.update(state="review")
                     run.update(message=message, finished_at=datetime.now(timezone.utc).isoformat())
@@ -1686,44 +1743,41 @@ class ScriptDrama:
                     raise DramaStopped
                 number = run["asset_queue"][0]
                 asset = next(a for a in run["assets"] if a["id"] == number)
-                if asset.get("parent") and not any(
-                    a["id"] == asset["parent"] and a.get("approved") and self.has_image(directory, a)
-                    for a in run["assets"]
+                parent = next((a for a in run["assets"] if a["id"] == asset.get("parent")), None)
+                if asset.get("parent") and not (
+                    parent and parent.get("approved") and artwork.available(directory, parent)
                 ):
                     raise ServiceFailure("请先核准角色基础形象，再生成服装造型")
+                edit = run.get("asset_edits", {}).get(str(number))
+                verb = "编辑" if edit else "生成"
                 run.update(state="running", active_asset=number, busy_image=True,
-                           message=f"正在生成{ASSET_LABELS[asset['kind']]}参考图 · {asset['name']}")
+                           message=f"正在{verb}{ASSET_LABELS[asset['kind']]}参考图 · {asset['name']}")
                 self.write(conn, run)
             with self.store.connect() as conn:
                 profile, keys = self.production.profile(conn), self.production.keys(conn)
             image_key = "ark" if profile.image_provider == "seedream" else "openai"
             if not (profile.image_model() and keys.get(image_key)):
                 raise ServiceFailure("请在模型配置中保存并应用图片模型，以生成分镜参考图")
-            prompt = asset.get("prompt") or self.asset_template(run, asset["kind"]).replace("{description}", asset["description"])
-            size = (1536, 1024) if asset["kind"] in {"character","outfit"} else (
-                (1024, 768) if asset["kind"] == "location" else (1024, 1024))
-            source = self.asset_path(directory, asset["parent"]) if asset.get("parent") else None
-            output = self.asset_path(directory, number)
-            candidate = output.with_name(output.stem + "-candidate.image")
+            if edit:
+                entry = artwork.find(asset, edit["source"])
+                if not entry:
+                    raise ServiceFailure("编辑底图已不可用，请重新选择图片")
+                source = artwork.version_path(directory, asset, entry)
+                prompt, size = storyboard.image_edit_request(source, edit["note"])
+            else:
+                prompt = asset.get("prompt") or self.asset_template(run, asset["kind"]).replace("{description}", asset["description"])
+                size = (1536, 1024) if asset["kind"] in {"character","outfit"} else (
+                    (1024, 768) if asset["kind"] == "location" else (1024, 1024))
+                source = artwork.current_path(directory, parent) if parent else None
+            candidate = directory / f"asset-{number}-candidate.image"
+            candidate.unlink(missing_ok=True)
             self.render_image(self.production.media_services(profile, keys), candidate, prompt, size, source)
             with self.store.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 run = json.loads(self.record(conn, key)["document"])
                 asset = next(a for a in run["assets"] if a["id"] == number)
-                candidate.replace(output)
-                asset.pop("stale", None)
-                asset.update(ready=True, approved=False, image_revision=asset.get("image_revision", 0)+1,
-                             revision=asset.get("revision", 0)+1, image_prompt=prompt)
-                for child in run["assets"]:
-                    if child.get("parent") == number:
-                        child.update(ready=False, stale=True, approved=False)
-                affected = {number, *(a["id"] for a in run["assets"] if a.get("parent")==number)}
-                timelines = [run,*run.get("video_tracks",{}).values()]
-                for ep in (ep for track in timelines for ep in track["episodes"]):
-                    for shot in ep["shots"]:
-                        if not (shot.get("frames") or shot.get("task")) and affected.intersection(shot["references"]):
-                            shot.pop("prompt_prepared", None)
-                            self.mark_prompt_changed(shot)
+                artwork.store_image(directory, asset, candidate, prompt, parent, edit)
+                run.get("asset_edits", {}).pop(str(number), None)
                 run["asset_queue"].pop(0)
                 run.pop("busy_image", None)
                 run.pop("active_asset", None)
@@ -1837,11 +1891,10 @@ class ScriptDrama:
                 raise SubmissionFailure("图片请求中断，请在供应商处核对任务和费用后继续") from exc
 
     def snapshot_references(self, directory, selected):
-        # Redraws replace the asset atomically, so these links keep exactly the
-        # submitted local versions without duplicating image data for every shot.
+        # Keep submitted references accessible even after deletion from the gallery.
         versions = []
         for asset in selected:
-            reference = self.asset_path(directory,asset["id"])
+            reference = artwork.current_path(directory, asset)
             revision = asset.get("image_revision", 0)
             snapshot = self.reference_path(directory, asset["id"], revision)
             try:
@@ -1858,7 +1911,7 @@ class ScriptDrama:
         if not shot.get("task"):
             raw.unlink(missing_ok=True)
             selected = [assets[ref] for ref in shot["references"]]
-            references = [self.asset_path(directory, asset["id"]) for asset in selected]
+            references = [artwork.current_path(directory, asset) for asset in selected]
             low, high, limit = VIDEO_LIMITS[settings["video_family"]]
             if not low <= shot["seconds"] <= high or len(references) > limit:
                 raise ServiceFailure("镜头时长或参考图数量超出视频模型限制")
@@ -2033,7 +2086,11 @@ def drama_router(store, production):
 
     @router.put("/{key}/assets/{number}/prompt")
     def edit_asset_prompt(key: UUID, number: int, edit: AssetPromptEdit):
-        return manager.edit_prompt(str(key), number, edit)
+        return manager.edit_asset(str(key), number, edit)
+
+    @router.post("/{key}/assets/{number}/versions")
+    def edit_asset_version(key: UUID, number: int, edit: AssetVersionEdit):
+        return manager.edit_asset(str(key), number, edit)
 
     @router.get("/{key}/assets/{number}/references/{revision}")
     def reference_image(key: UUID, number: int, revision: int):
@@ -2044,11 +2101,16 @@ def drama_router(store, production):
             return FileResponse(path, media_type=image_type(handle.read(16)))
 
     @router.get("/{key}/assets/{number}")
-    def image(key: UUID, number: int):
-        run = manager.get(str(key))
-        if not any(item["id"] == number and item.get("ready") for item in run["assets"]):
+    def image(key: UUID, number: int, v: int | None = Query(default=None, ge=0)):
+        with manager.store.connect() as conn:
+            run = json.loads(manager.record(conn, str(key))["document"])
+        asset = next((item for item in run["assets"] if item["id"] == number), None)
+        if not asset or (v is None and not asset.get("ready")):
             raise HTTPException(404, "参考图尚未生成")
-        path = manager.asset_path(manager.root / str(key), number)
+        entry = artwork.find(asset, v if v is not None else asset.get("image_revision", 0))
+        if not entry:
+            raise HTTPException(404, "找不到该图片版本")
+        path = artwork.version_path(manager.root / str(key), asset, entry)
         if not path.is_file():
             raise HTTPException(404, "本地参考图文件缺失")
         with path.open("rb") as handle:

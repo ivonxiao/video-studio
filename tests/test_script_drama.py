@@ -513,6 +513,76 @@ class ScriptWorkflowTests(unittest.TestCase):
             self.assertEqual(final["episodes"][0]["shots"][1]["frames"],96)
             self.assertEqual(video_calls,[1,4,2])
 
+    def test_edit_asset_versions_pin_source_and_preserve_approved_references(self):
+        key = str(uuid4())
+        url = "/api/script-dramas/" + key
+        changes = "只将上衣改为蓝色"
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"STUDIO_DATA_DIR":folder}),
+              TestClient(create_app(), base_url="http://localhost") as client):
+            preset = client.put("/api/production/media-presets", json=dict(kind="image", name="fixture",
+                connection=dict(base_url="https://example.com/v1", api_key="fake", image_provider="gpt-image", model="test")))
+            client.post("/api/production/media-presets/"+preset.json()["id"]+"/activate").raise_for_status()
+            with patch.object(ScriptDrama, "launch"):
+                client.post("/api/script-dramas", json=dict(id=key, title="测试剧", script=SCRIPT)).raise_for_status()
+            store = ProjectStore(Path(folder))
+            directory = store.path / "script-dramas" / key
+            directory.mkdir(exist_ok=True)
+            original = directory / "asset-1.image"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=96x64",
+                            "-frames:v", "1", str(original.with_suffix(".jpg"))], check=True)
+            original.with_suffix(".jpg").rename(original)
+            shutil.copyfile(original, directory / "asset-2.image")
+            with store.connect() as conn:
+                run = json.loads(ScriptDrama.record(conn, key)["document"])
+                actor = dict(id=1, kind="character", name="林夕", description="短发", prompt="生成角色",
+                             ready=True, approved=True, image_revision=1)
+                outfit = dict(id=2, kind="outfit", name="风衣", description="灰色", parent=1,
+                              ready=True, approved=True, image_revision=1)
+                run.update(state="review", assets=[actor,outfit])
+                run["episodes"][0]["shots"] = [dict(number=1, references=[2], dialogue=[], custom_prompt="旧分镜")]
+                ScriptDrama.write(conn, run)
+
+            def change(action, version, revision, note="", number=1):
+                return client.post(f"{url}/assets/{number}/versions",
+                    json=dict(action=action, revision=revision, image_revision=version, note=note))
+
+            def generate(source, reference, prompt, size, destination):
+                self.assertEqual((source, size), (None, (96,64)))
+                self.assertIn(changes, prompt)
+                self.assertIn("Apply only the changes", prompt)
+                self.assertNotIn("生成角色", prompt)
+                destination.write_bytes(reference.read_bytes() + b"edited")
+
+            self.assertEqual(change("edit",1,0).status_code,422)
+            self.assertEqual(change("edit",99,0,changes).status_code,409)
+            with patch.object(MediaServices, "image", side_effect=generate) as draw:
+                for version in (1,2):
+                    change("edit",version,version-1,changes).raise_for_status()
+                    result = self.wait_for(client, url, "review")
+                    current, look = result["assets"]
+                    self.assertTrue(current["approved"] and look["approved"])
+                    self.assertEqual(current["image_revision"], 1)
+                    self.assertFalse(result["episodes"][0]["shots"][0].get("prompt_stale"))
+                self.assertEqual(draw.call_count,2)
+            self.assertEqual(current["version_history"][0]["source_number"], 2)
+            self.assertEqual(client.get(url+"/assets/1?v=3").content, original.read_bytes()+b"editededited")
+            self.assertEqual(change("activate",3,0).status_code,409)
+            switched = change("activate",3,2).raise_for_status().json()
+            self.assertTrue(switched["episodes"][0]["shots"][0]["prompt_stale"])
+            self.assertTrue(switched["assets"][1]["stale"])
+            self.assertEqual(change("activate",1,1,number=2).status_code,409)
+            self.assertEqual(change("delete",3,3).status_code,409)
+            with store.connect() as conn:
+                run = json.loads(ScriptDrama.record(conn, key)["document"])
+            manager = ScriptDrama(store, Mock())
+            manager.snapshot_references(directory, [run["assets"][0]])
+            change("activate",1,3).raise_for_status()
+            change("delete",3,4).raise_for_status()
+            self.assertEqual(client.get(url+"/assets/1?v=3").status_code,404)
+            self.assertEqual(client.get(url+"/assets/1/references/3").content,original.read_bytes()+b"editededited")
+            restored = change("activate",1,2,number=2).raise_for_status().json()
+            self.assertTrue(restored["assets"][1]["approved"])
+
     def test_independent_asset_edits_and_queued_redraws_survive_worker_writes(self):
         key = str(uuid4())
         url = "/api/script-dramas/" + key

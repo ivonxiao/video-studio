@@ -568,8 +568,7 @@ def ref_sheet(paths, target):
     return target
 
 
-def generate_image_edit(manager, run, folder, services, item, raw):
-    source = image_file(folder, {"version": item["edit_source_version"]})
+def image_edit_request(source, note):
     if not source.is_file():
         raise ServiceFailure("编辑底图文件缺失，请重新选择资产版本。")
     try:
@@ -582,8 +581,14 @@ def generate_image_edit(manager, run, folder, services, item, raw):
         "visual details, including the composition, aspect ratio, layout, lighting, style, character identity, "
         "wardrobe, background and visible lettering. Where the image shows multiple views of the same subject, "
         "apply each requested change consistently across the applicable views. Return the complete edited image."
-        f"\nRequested changes: {item['redraw_note']}"
+        f"\nRequested changes: {note}"
     )
+    return prompt, size
+
+
+def generate_image_edit(manager, run, folder, services, item, raw):
+    source = image_file(folder, {"version": item["edit_source_version"]})
+    prompt, size = image_edit_request(source, item["redraw_note"])
     manager.submit_once(run,item,"image_task",lambda: services.image(source,None,prompt,size,raw) or item["version"])
 
 

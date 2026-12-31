@@ -1,6 +1,8 @@
 import React, {useMemo, useState} from 'react';
-import {Alert, Button, Empty, Image, Input, Modal, Space, Tabs, Tag} from 'antd';
-import {EditOutlined, PictureOutlined, SearchOutlined} from '@ant-design/icons';
+import {Alert, Button, Empty, Image, Input, Modal, Tabs, Tag} from 'antd';
+import {EditOutlined, HistoryOutlined, PictureOutlined, SearchOutlined} from '@ant-design/icons';
+import {AssetVersionModal, VersionStatus, versionLabel} from './asset-version-modal.jsx';
+import {ImagePreviewProvider} from './image-preview.jsx';
 import OutfitEditor from './script-outfit-editor.jsx';
 import {outfitAvailability} from './script-outfits.js';
 import {appPath} from './app-path.js';
@@ -15,10 +17,13 @@ function promptFor(run, asset) {
   return run.asset_templates[asset.kind].replace('{description}',()=>asset.description);
 }
 
-export function AssetGallery({review, base, allow, busy, run, onSave, onConfirm, episode, compact=false}) {
+export function AssetGallery({review, base, allow, busy, run, onSave, episode, compact=false}) {
   const [filter,setFilter] = useState('all');
   const [query,setQuery] = useState('');
   const [image,setImage] = useState(null);
+  const [historyId,setHistoryId] = useState(null);
+  const [editSource,setEditSource] = useState(null);
+  const [note,setNote] = useState('');
   const [actor,setActor] = useState(null);
   const [draft,setDraft] = useState(null);
   const [failure,setFailure] = useState(null);
@@ -34,7 +39,9 @@ export function AssetGallery({review, base, allow, busy, run, onSave, onConfirm,
   const canDraw = asset=>!locked(asset) && !paused && !run.stopping && !parents.has(asset.id)
     && !queue.includes(asset.parent) && review.eligible(asset);
   const selected = draft && review.assets.find(asset=>asset.id===draft.id);
-  const imageUrl = asset=>appPath(base+'/assets/'+asset.id+'?v='+(asset.image_revision || 0));
+  const imageUrl = (asset,version)=>appPath(base+'/assets/'+asset.id+'?v='+(version?.version ?? asset.image_revision ?? 0));
+  const history = review.assets.find(asset=>asset.id===historyId);
+  const editing = editSource && review.assets.find(asset=>asset.id===editSource.id);
   const outfits = useMemo(() => compact ? null : outfitAvailability(run), [compact, run]);
   const canEditOutfits = allow && ['review','cancelled'].includes(run.state);
 
@@ -46,6 +53,26 @@ export function AssetGallery({review, base, allow, busy, run, onSave, onConfirm,
       setActor(null);
       setFilter('outfit');
       setQuery('');
+    } catch(error) {
+      setFailure(error.message);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  function openEditor(asset,version) {
+    setFailure(null);
+    setNote('');
+    setEditSource({id:asset.id, revision:asset.revision||0, version});
+  }
+
+  async function submitImageEdit() {
+    setPending('edit');
+    setFailure(null);
+    try {
+      await onSave(editSource.id,{action:'edit',revision:editSource.revision,
+        image_revision:editSource.version.version,note:note.trim()},'versions');
+      setEditSource(null);
     } catch(error) {
       setFailure(error.message);
     } finally {
@@ -77,36 +104,44 @@ export function AssetGallery({review, base, allow, busy, run, onSave, onConfirm,
       : run.active_asset===asset.id?'running':'queued'
       : asset.approved && asset.ready ? 'approved' : asset.ready ? 'ready' : available ? 'missing' : 'waiting';
     const parent = review.assets.find(item=>item.id===asset.parent);
-    const changed = asset.ready && asset.image_prompt && asset.prompt && asset.image_prompt!==asset.prompt;
+    const versions = asset.version_history || [];
+    const current = versions.find(version=>version.current);
+    const candidate = current?.status==='ready' ? null : versions.find(version=>!version.current && version.status==='ready');
+    const previews = [current,candidate].filter(Boolean);
+    const changed = current?.generation_mode!=='edit' && asset.ready && asset.image_prompt && asset.prompt && asset.image_prompt!==asset.prompt;
     const canBindOutfit = outfits?.editable.has(asset.id);
     return <article className="drama-asset-tile" key={asset.id} aria-label={asset.name}>
       <div className="drama-asset-visual">
-        {asset.ready ? <button type="button" className="drama-asset-open" aria-label={'放大查看'+asset.name}
-          onClick={()=>setImage({src:imageUrl(asset),name:asset.name})}><img src={imageUrl(asset)} alt="" loading="lazy"/></button>
-          : <span className="drama-asset-placeholder"><PictureOutlined/><span>{STATUSES[status]}</span></span>}
+        {previews.length ? previews.map(version=><button key={version.version} type="button" className="drama-asset-open"
+          aria-label={'放大查看'+asset.name+' · '+versionLabel(version)}
+          onClick={()=>setImage({src:imageUrl(asset,version),name:asset.name})}>
+          <img src={imageUrl(asset,version)} alt="" loading="lazy"/>
+          <span className="asset-version-caption"><VersionStatus version={version}/><small>{versionLabel(version)}</small></span>
+        </button>) : <span className="drama-asset-placeholder"><PictureOutlined/><span>{STATUSES[status]}</span></span>}
       </div>
       <div className="drama-asset-info">
         <div className="drama-asset-title"><h3>{asset.name}</h3>
-          <Tag role="status" color={status==='approved'?'success':status==='failed'?'error':slot>=0||status==='ready'?'processing':'default'}>
-            {STATUSES[status]}</Tag></div>
+          {(!asset.ready||slot>=0) && <Tag role="status" color={status==='failed'?'error':slot>=0?'processing':'default'}>
+            {STATUSES[status]}</Tag>}</div>
         <p className="form-hint">{ASSET[asset.kind]}{parent?' · 基础形象 '+parent.name:''}</p>
         <p className="drama-asset-description">{asset.prompt && <strong>解析时的描述　</strong>}{asset.description}</p>
         {status==='failed' ? <Alert type="error" title={run.error} showIcon/> :
-          slot>=0 && asset.ready ? <p className="form-hint">当前图保留至新图生成成功。</p> :
+          slot>=0 && asset.approved ? <p className="form-hint">新图核准后才会用于制作。</p> :
           changed ? <p className="form-hint">提示词已修改，当前图仍为旧版。</p> :
           asset.stale && <p className="form-hint">基础形象已更换，需重新出图。</p>}
-        <Space wrap className="drama-asset-actions">
+        <div className="drama-asset-actions">
+          {versions.length>0 && <Button size="small" icon={<HistoryOutlined/>}
+            onClick={()=>setHistoryId(asset.id)}>版本管理（{versions.length}）</Button>}
+          {current && <Button size="small" disabled={busy||!canDraw(asset)||!!current.error}
+            onClick={()=>openEditor(asset,current)}>图片编辑</Button>}
           <Button size="small" icon={<EditOutlined/>} disabled={busy || !run.asset_templates}
             onClick={()=>edit(asset,false)}>{locked(asset)?'查看提示词':'编辑提示词'}</Button>
           <Button size="small" loading={status==='running'} disabled={busy || !canDraw(asset)}
-            onClick={()=>edit(asset,true)}>{asset.ready?'重新出图':'生成参考图'}</Button>
+            onClick={()=>edit(asset,true)}>{versions.length?'重新生成':'生成参考图'}</Button>
           {!compact && asset.kind==='character' && <Button size="small"
             disabled={busy || !canEditOutfits || !canBindOutfit}
             onClick={()=>{setFailure(null);setActor(asset);}}>新增造型</Button>}
-          {asset.ready && <Button size="small" type={asset.approved?'default':'primary'}
-            disabled={busy || locked(asset) || !available || asset.approved || queue.includes(asset.parent)}
-            onClick={()=>onConfirm(asset.id,asset.image_revision||0)}>{asset.approved?'已核准':'核准'}</Button>}
-        </Space>
+        </div>
         {outfits && asset.kind==='character' && !canBindOutfit && ['review','cancelled','complete'].includes(run.state) &&
           <p className="form-hint">{outfits.appearances.has(asset.id) ?
             '当前分段方案的出镜段已提交或生成。可到「分集交付」切换到有待制作段的方案后换装。' :
@@ -125,16 +160,38 @@ export function AssetGallery({review, base, allow, busy, run, onSave, onConfirm,
       : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={query?'没有匹配的资产':'当前范围没有已登记的参考资产'}/>}
     {image && <Image src={image.src} alt={image.name} style={{display:'none'}}
       preview={{open:true,onOpenChange:open=>{if (!open) setImage(null);}}}/>}
+    {history && <ImagePreviewProvider><AssetVersionModal asset={history} busy={busy}
+      imageUrl={version=>imageUrl(history,version)} onClose={()=>setHistoryId(null)}
+      editable={!locked(history)&&!queue.includes(history.parent)&&!parents.has(history.id)}
+      canEdit={canDraw(history)} onEdit={version=>openEditor(history,version)}
+      onChange={(version,action)=>onSave(history.id,{action,revision:history.revision||0,
+        image_revision:version.version},'versions')}/></ImagePreviewProvider>}
+    {editing && <Modal open title={editing.name+' · 图片编辑'} width={560}
+      onCancel={()=>{if(!pending)setEditSource(null);}} cancelText="取消" okText={queue.length?'加入编辑队列':'提交图片编辑'}
+      confirmLoading={pending==='edit'} okButtonProps={{disabled:busy||!canDraw(editing)||!note.trim()}}
+      onOk={submitImageEdit}>
+      <div className="drama-edit-source">
+        <Image src={imageUrl(editing,editSource.version)} alt={editing.name+'编辑底图'}/>
+        <span>{versionLabel(editSource.version)} · 编辑底图</span>
+      </div>
+      <label htmlFor="drama-edit-note">修改要求</label>
+      <Input.TextArea id="drama-edit-note" value={note} disabled={!!pending} maxLength={PROMPT_LIMIT}
+        autoSize={{minRows:3,maxRows:9}} placeholder="例如，把内搭改为白色，保留外套和人物五官"
+        onChange={event=>setNote(event.target.value)}/>
+      <p className="form-hint">只上传所选底图，按修改要求生成候选版。核准后才会用于制作，按图片模型实际调用计费。</p>
+      {failure && <Alert type="error" showIcon title={failure}/>}
+    </Modal>}
     {actor && <OutfitEditor actor={actor} run={run} episode={episode} busy={pending==='outfit'||busy}
       onCancel={()=>setActor(null)} onSave={createLook} failure={failure}/>}
-    {selected && <Modal open width={740} title={selected.name+' · '+(draft.redraw?'出图设置':'资产提示词')}
+    {selected && <Modal open width={740} title={selected.name+' · '+(draft.redraw&&selected.ready?'重新生成':draft.redraw?'出图设置':'资产提示词')}
       onCancel={()=>{if (!pending) setDraft(null);}} footer={null}>
       <div className="drama-prompt-head">
         {selected.ready && <Image width={144} src={imageUrl(selected)} alt={selected.name}/>}
         <div><p><strong>解析时的描述</strong>　{selected.description}</p>
+          {draft.redraw && selected.ready && <p>按下方完整提示词重新生成。要基于现有图片修改，请使用「图片编辑」。</p>}
           {selected.kind==='character' && <p>要修正性别、年龄或外貌，请在下方提示词中替换冲突的描述，再保存并出图。只在换装时新增造型。</p>}
           {selected.parent && <p>使用已核准的角色基础形象作为参考。</p>}
-          {run.assets.some(item=>item.parent===selected.id) && <p>替换基础形象后，关联造型需要重新出图。</p>}
+          {run.assets.some(item=>item.parent===selected.id) && <p>核准新基础形象后，关联造型需要重新核对。</p>}
         </div>
       </div>
       <div className="drama-status-line">

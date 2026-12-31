@@ -42,11 +42,11 @@ STANDALONE_PROP = (
     "Omit holders, hands, fingers, all body parts, mannequins, human silhouettes and reflections around the object. "
     "Use any mentioned handling or interaction only to infer the object's shape, scale, condition or function."
 )
-TURNAROUND_LAYOUT = (
-    "Create ONE wide photographic character turnaround sheet (3:2 or wider), EXACTLY FOUR views. "
+TURNAROUND_LAYOUT_TEMPLATE = (
+    "Create ONE wide {medium}character turnaround sheet (3:2 or wider), EXACTLY FOUR views. "
     "On the left, show a tight eye-level front-facing head-and-shoulders portrait with white space above the hair. "
     "Include the full head, neck, collarbones and collar. Crop at the upper chest at armpit height or higher, "
-    "excluding torso, waist, hands and elbows. Keep realistic skin texture. "
+    "excluding torso, waist, hands and elbows. {skin_detail}"
     "On the right, show exactly three separate full-body views of the same person, ordered left to right: "
     "straight front, true 90-degree left-side profile, straight back. The three standing views must be "
     "equally scaled, aligned at the feet and visible from head to soles, with clear gaps between silhouettes. "
@@ -55,6 +55,10 @@ TURNAROUND_LAYOUT = (
     "Exclude captions, frames, dividers, bags, badge holders, lanyards, carried props and other people. "
     "Keep all hands open and empty. No edge glow or rim-light halos."
 )
+TURNAROUND_LAYOUT = TURNAROUND_LAYOUT_TEMPLATE.format(
+    medium="photographic ", skin_detail="Keep realistic skin texture. "
+)
+STYLE_NEUTRAL_TURNAROUND_LAYOUT = TURNAROUND_LAYOUT_TEMPLATE.format(medium="", skin_detail="")
 
 
 def character_context(run,item):

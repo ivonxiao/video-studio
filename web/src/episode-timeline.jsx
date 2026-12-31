@@ -4,7 +4,7 @@ import {DownloadOutlined, FullscreenExitOutlined, FullscreenOutlined, LeftOutlin
 
 const FPS = 24;
 
-function timecode(seconds) {
+export function timecode(seconds) {
   const tenths = Math.floor(Math.max(0, seconds) * 10);
   return String(Math.floor(tenths / 600)).padStart(2, '0') + ':' +
     String(Math.floor(tenths / 10) % 60).padStart(2, '0') + '.' + tenths % 10;
@@ -55,7 +55,7 @@ function PreviewMonitor({name, version, enabled, playing, togglePlayback, report
   </figure>;
 }
 
-function SegmentTrack({track, cursor, segmentIndex, canPlay, seek}) {
+export function SegmentTrack({track, cursor, segmentIndex, canPlay, seek, shotTrack=false}) {
   const scroll=useRef(null);
   const [edges,setEdges]=useState({left:false,right:false});
   const widths=track.map(part=>Math.max(153,Math.round(part.seconds*14)));
@@ -90,7 +90,7 @@ function SegmentTrack({track, cursor, segmentIndex, canPlay, seek}) {
   }
   return <>
     <div className="episode-track-heading">
-      <h3>成片时间线</h3>
+      <h3>{shotTrack?'镜头时间线':'成片时间线'}</h3>
       <Space size={4}>
         <Button size="small" aria-label="向前滚动分段" title="向前滚动分段" icon={<LeftOutlined/>}
           disabled={!edges.left} onClick={()=>move(-1)}/>
@@ -98,19 +98,20 @@ function SegmentTrack({track, cursor, segmentIndex, canPlay, seek}) {
           disabled={!edges.right} onClick={()=>move(1)}/>
       </Space>
     </div>
-    <div ref={scroll} className="episode-track-scroll" aria-label="本集分段轨道" onScroll={updateEdges}>
+    <div ref={scroll} className="episode-track-scroll" aria-label={shotTrack?'本集镜头轨道':'本集分段轨道'} onScroll={updateEdges}>
       <div className="episode-track" style={{gridTemplateColumns:widths.map(width=>`minmax(${width}px, ${width}fr)`).join(' ')}}>
         {track.map(({job,take,start,end},i)=>{
           const isCurrent=i===segmentIndex;
           const label=job.video_status==='running'?'生成中':job.video_status==='waiting'?'排队中':
-            take?'V'+take.number:job.segment_error?'生成失败':'待生成';
+            take?(shotTrack?'已生成':'V'+take.number):job.segment_error?'生成失败':'待生成';
           const range=timecode(start)+' – '+timecode(end);
-          const title='第 '+(i+1)+' 段 · '+range+' · '+label;
+          const partTitle=shotTrack?(job.label||'镜头 '+(i+1)):'第 '+(i+1)+' 段';
+          const title=partTitle+' · '+range+' · '+label;
           const progress=Math.max(0,Math.min(1,(cursor-start)/(end-start)));
           return <div className="episode-track-cell" key={job.start}>
             <button type="button" className={take?'episode-take episode-take-ready':'episode-take'}
               aria-label={title} title={title} aria-pressed={isCurrent} disabled={!canPlay} onClick={()=>seek(start)}>
-              <span className="episode-take-header"><strong>第 {i+1} 段</strong><span className="episode-take-state">{label}</span></span>
+              <span className="episode-take-header"><strong>{partTitle}</strong><span className="episode-take-state">{label}</span></span>
               <span className="episode-take-range">{range}</span>
             </button>
             {isCurrent&&<span className="episode-playhead" aria-hidden="true" style={{left:(progress*100)+'%'}}/>}

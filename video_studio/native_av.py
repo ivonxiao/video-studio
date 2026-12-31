@@ -857,9 +857,7 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
     if h3:
         parts.append("同一 [Shot] 内按时间连续拍摄。接续同一动作时，沿用前一画面的人物朝向、姿势、手部和道具状态。")
     elif override is None:
-        parts.append("镜头时间为参考，可为完整动作与对白微调秒点。标为同一镜头的画面连续拍摄，"
-                     "其余镜号按分镜顺序直接硬切，不能用摇移、溶解或叠化把两个机位接成一个镜头。"
-                     "在本段结束前完成已列动作和台词。完成后保持分镜明确的画面状态。")
+        parts.append(video_prompt.DIRECT_CUT_RULE)
     label=reference_label(run["video_family"])
     slots={key:asset_token(label.format(n),tiles.get(key)) for n,ids in enumerate(associations,1) for key in ids}
     cast_tokens={slot_token for key,slot_token in slots.items() if images[key]["kind"]=="characters"}
@@ -915,13 +913,9 @@ def job_request(run,ep,folder,job,i,cues,*,preview=False,gateway=False,refresh_r
     if refs:
         references=[slots[key]+"（"+video_prompt.CATEGORIES[images[key]["kind"]]+"定稿）" for key in slots]
         references.extend(label.format(n)+"（构图或修订参考）" for n,ids in enumerate(associations,1) if not ids)
-        reference_guide.append("定稿参考："+"；".join(dict.fromkeys(references))+
-                     "。对应人物定稿锁定该角色的脸、发型及整套服装（颜色、材质、款式和配件）。"
-                     "同一角色从正面切到背面仍是同一个人，同一时刻同一角色只出现一次。"
-                     "人物站位和走位以各镜分镜为准，镜头之间的站位变化按原片切点呈现。"
-                     "同一造型的脸和服装不得与同行角色互换。"
-                     "道具的颜色、材质和造型以对应定稿图为准。场景的建筑外观、装修和配色以对应定稿图为准。"
-                     "按分镜描述安排人物相对位置、进出方向和画面占比，每镜只呈现该镜指定角色。")
+        reference_guide.append("定稿参考："+"；".join(dict.fromkeys(references))+"。"
+                               +video_prompt.REFERENCE_RETENTION_RULE+
+                               "人物站位和走位以各镜分镜为准，镜头之间的站位变化按原片切点呈现。")
         if any(images[key].get("design_format")==storyboard.CHARACTER_TURNAROUND for key in slots):
             reference_guide.append("角色定稿中的不同视角属于同一人。成片采用分镜规定的构图。")
         for key,slot_token in slots.items():

@@ -5,6 +5,7 @@ import {ArrowRightOutlined, PlayCircleFilled, SettingOutlined, VideoCameraOutlin
 import {AssetMergeLimit,AutoReviewLimits,defaultAssetMergeLimit,defaultAutoReview,LimitInput} from './attempts.jsx';
 import Director from './director.jsx';
 import ModelSettings from './model-settings.jsx';
+import SegmentReferenceImages from './segment-reference-images.jsx';
 import {ImagePreviewProvider,PreviewButton} from './image-preview.jsx';
 import {marketLabel as version} from './market.js';
 import {ImageFailureDetails,imageFailureTitle} from './image-failure.jsx';
@@ -193,29 +194,6 @@ function SegmentVersions({run,episode,job,path,act,busy,openVideoSettings,openAs
       {error&&<Alert type="error" showIcon title={error} description={assetStep||undefined}
         action={needsAssetApproval(error)?<Button onClick={()=>openAssets(error)}>查看资产</Button>:
           connectionAction(error,tab=>{setDialog(null);openVideoSettings(tab);})}/>}</Modal></section>;
-}
-
-function SegmentReferenceImages({references,images,path,draft,updating}){
-  const textAssets=(references.video_assets||[]).filter(asset=>asset.text_only);
-  const title=draft?'草稿参考图顺序':'下次生成的参考图顺序';
-  return <>
-    <h3>{title}</h3>
-    {updating?<p>草稿引用待核对</p>:references.reference_images?.length?<ol className="segment-reference-slots" aria-label={title}>
-      {references.reference_images.map(ref=><li key={ref.label}>
-        <strong>{ref.label}</strong>
-        <span>{ref.name}</span>
-        <Space wrap size="small">{ref.asset_ids.map(id=>{
-          const item=images[id];
-          if(!item)return null;
-          const src=path+'/images/'+item.version;
-          return <PreviewButton src={src} title={item.name} key={id} doubleClick>
-            <img loading="lazy" src={src} alt={item.name}/>
-          </PreviewButton>;
-        })}</Space>
-      </li>)}
-    </ol>:<p>当前分段无参考图片。</p>}
-    {!updating&&textAssets.length>0&&<p>文字参考　{textAssets.map(item=>item.name).join('、')}</p>}
-  </>;
 }
 
 function SegmentPromptEditor({draft,onChange,images,shots,request,promptUrl,save,cancel,error,busy}){

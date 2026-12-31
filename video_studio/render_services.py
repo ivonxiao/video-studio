@@ -301,6 +301,11 @@ def https_reference(value):
     return url.scheme=="https" and bool(url.hostname)
 
 
+def h3_transport(base):
+    # A local SSH forward must bypass system proxies, including macOS proxy settings.
+    return {"trust_env": False} if urlsplit(base).hostname in {"localhost", "127.0.0.1", "::1"} else {}
+
+
 class MediaServices:
     def __init__(self,profile,keys):
         self.profile=profile
@@ -506,6 +511,17 @@ class MediaServices:
         return VideoRejected(" · ".join(filter(None,parts)),dict(
             http_status=res.status_code,error_code=code or None,request_id=request_id or None,failure_detail=message))
 
+    def upload_h3(self, base, headers, file, label):
+        hint = "请检查本机 SSH 隧道和远端 ComfyUI 服务" if h3_transport(base) else "请检查 H3 服务与网关"
+        try:
+            response = httpx.post(base+"/upload/image", headers=headers, files={"image":file},
+                                  data={"type":"input","overwrite":"true"}, timeout=120, **h3_transport(base))
+        except httpx.HTTPError as exc:
+            raise ServiceFailure(f"自部署 H3 上传{label}无法连接 {urlsplit(base).netloc}，{hint}。本镜头尚未提交。") from exc
+        if response.is_error:
+            raise ServiceFailure(f"自部署 H3 上传{label}返回 HTTP {response.status_code}，{hint}。本镜头尚未提交。")
+        return self.response(response, "自部署 H3 上传"+label)
+
     def submit_video(self,prompt,references,duration,ratio,*,motion_guide=None,aligned_motion=False,audio="generate"):
         p=self.profile
         lo,hi,limit=VIDEO_LIMITS[p.video_family]
@@ -545,9 +561,7 @@ class MediaServices:
                     name,data=h3_comfyui.png_reference(ref)
                 except (OSError,subprocess.SubprocessError) as exc:
                     raise Rejected("无法转换 H3 参考图为 PNG") from exc
-                upload=httpx.post(base+"/upload/image",headers=headers,
-                    files={"image":(name,data,"image/png")},data={"type":"input","overwrite":"true"},timeout=120)
-                uploaded=self.response(upload,"自部署 H3 上传参考图")
+                uploaded=self.upload_h3(base,headers,(name,data,"image/png"),"参考图")
                 if uploaded.get("name")!=name or uploaded.get("subfolder"):
                     raise Rejected("H3 参考图上传后文件名不匹配")
                 names.append(name)
@@ -556,9 +570,7 @@ class MediaServices:
                 with motion_guide.open("rb") as content:
                     guide="ds-guide-"+hashlib.file_digest(content,"sha256").hexdigest()+".mp4"
                     content.seek(0)
-                    upload=httpx.post(base+"/upload/image",headers=headers,files={"image":(guide,content,"video/mp4")},
-                                      data={"type":"input","overwrite":"true"},timeout=120)
-                uploaded=self.response(upload,"自部署 H3 上传原片引导视频")
+                    uploaded=self.upload_h3(base,headers,(guide,content,"video/mp4"),"原片引导视频")
                 if uploaded.get("name")!=guide or uploaded.get("subfolder"):
                     raise Rejected("H3 原片引导视频上传后文件名不匹配")
             payload=h3_comfyui.workflow(prompt,names,duration,ratio,guide=guide,aligned=aligned_motion,audio=audio)
@@ -578,7 +590,8 @@ class MediaServices:
                 endpoint=base+"/contents/generations/tasks"
                 payload.update(resolution=resolution.lower(),watermark=False)
         with track(self.ledger,p.cost_model("video"),seconds=duration,variant=resolution) as call:
-            res=httpx.post(endpoint,headers=headers,json=payload,timeout=180)
+            transport = h3_transport(base) if protocol=="h3-comfyui" else {}
+            res=httpx.post(endpoint,headers=headers,json=payload,timeout=180,**transport)
             if call is not None:
                 call["http_status"]=res.status_code
             if res.is_error:
@@ -601,13 +614,13 @@ class MediaServices:
             prompt_id=str(UUID(str(task)))
             base=self.profile.video_url()
             headers=self.headers(self.profile.video_service())
-            with httpx.Client(timeout=5) as client:
+            with httpx.Client(timeout=5,**h3_transport(base)) as client:
                 client.post(base+"/queue",headers=headers,json={"delete":[prompt_id]}).raise_for_status()
                 client.post(base+"/interrupt",headers=headers,json={"prompt_id":prompt_id}).raise_for_status()
         except (httpx.HTTPError,ValueError) as exc:
             raise ServiceFailure("自部署 H3 服务器未确认中止。请检查生成队列。") from exc
 
-    def await_video(self,task):
+    def await_video(self,task,*,on_poll=None):
         from .llm_usage import check_run_active
 
         p=self.profile
@@ -624,19 +637,40 @@ class MediaServices:
             path=base+{"ark":"/contents/generations/tasks/","wan":"/tasks/","minimax":"/query/video_generation/"}[protocol]
         url=h3_comfyui.history_path(base,task) if protocol=="h3-comfyui" else path+quote(str(task),safe="")
         deadline=time.monotonic()+10800
-        with httpx.Client(timeout=45) as client:
+        transport = h3_transport(base) if protocol=="h3-comfyui" else {}
+        failures = 0
+        missing = 0
+        with httpx.Client(timeout=12 if on_poll else 45,**transport) as client:
             while time.monotonic()<deadline:
                 check_run_active()
-                res=client.get(url,headers=self.headers(p.video_service()))
-                if res.status_code>=500 or res.status_code==429:
+                error = None
+                try:
+                    res=client.get(url,headers=self.headers(p.video_service()))
+                    if res.status_code>=500 or res.status_code==429:
+                        error = f"HTTP {res.status_code}"
+                except httpx.HTTPError as exc:
+                    if not on_poll:
+                        raise
+                    error = "查询超时" if isinstance(exc, httpx.TimeoutException) else "连接中断"
+                if error:
+                    if on_poll:
+                        failures += 1
+                        hint = "，请检查 H3 服务和本机 SSH 隧道" if protocol=="h3-comfyui" and transport else ""
+                        on_poll("retry", error+hint, failures)
+                        if failures >= 5:
+                            raise ServiceFailure(f"连续 {failures} 次无法查询视频任务（{error}）{hint}。恢复后继续制作将查询原任务。")
                     time.sleep(8)
                     continue
+                failures = 0
                 if res.is_error:
                     if call:
                         error=self.video_rejection(res,operation="查询视频任务")
                         self.ledger.finish_media(call["id"],error.diagnostic)
                     raise ServiceFailure(f"查询视频任务返回 HTTP {res.status_code}，继续时将复用任务编号")
-                body=res.json()
+                try:
+                    body=res.json()
+                except ValueError as exc:
+                    raise ServiceFailure("视频状态响应无法解析，请检查连接后继续查询原任务") from exc
                 if protocol=="openrouter":
                     result=body
                     status=body["status"].lower()
@@ -645,6 +679,19 @@ class MediaServices:
                 elif protocol=="h3-comfyui":
                     result,video=h3_comfyui.result(body,task,base)
                     status=result["status"]
+                    if on_poll and status == "pending":
+                        # ComfyUI returns an empty history for both a live job and an unknown ID.
+                        try:
+                            queue = client.get(base+"/queue", headers=self.headers(p.video_service()))
+                            queue.raise_for_status()
+                            jobs = queue.json()
+                            status = next((label for field, label in (("queue_running","running"),("queue_pending","queued"))
+                                           if any(len(item)>1 and item[1]==task for item in jobs[field])), "unconfirmed")
+                        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                            status = "unconfirmed"
+                        missing = missing+1 if status == "unconfirmed" else 0
+                        if missing >= 5:
+                            raise ServiceFailure("H3 连续 5 次未能在队列或历史中确认原任务。请核对服务和任务记录，继续制作会复用原编号。")
                 elif protocol=="wan":
                     result=body["output"]
                     status=result["task_status"].lower()
@@ -653,6 +700,8 @@ class MediaServices:
                     result=body.get("task",body) if protocol=="minimax" else body
                     status=result["status"].lower()
                     video=(result.get("content") or {}).get("url" if protocol=="minimax" else "video_url")
+                if on_poll:
+                    on_poll(status, None, missing)
                 if status==("completed" if protocol=="openrouter" else "succeeded"):
                     if call:
                         values=provider_usage(body,seconds=call["requested_seconds"],quantity=1)
@@ -704,7 +753,8 @@ class MediaServices:
                 headers=self.headers(p.video_service())
         tmp=path.with_suffix(".download")
         try:
-            with httpx.stream("GET",url,headers=headers,follow_redirects=not h3_download,timeout=180) as res:
+            transport = h3_transport(url) if h3_download else {}
+            with httpx.stream("GET",url,headers=headers,follow_redirects=not h3_download,timeout=180,**transport) as res:
                 if not res.is_success:raise ServiceFailure(f"下载产物返回 HTTP {res.status_code}")
                 with tmp.open("wb") as output:
                     for block in res.iter_bytes():output.write(block)

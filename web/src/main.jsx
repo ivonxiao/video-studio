@@ -18,9 +18,9 @@ const theme = {
   },
 };
 
-async function api(path, method, body) {
+async function api(path, method, body, signal) {
   const response = await fetch(appPath(path), {
-    method,
+    method, signal,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });

@@ -216,6 +216,10 @@ def ask(config, instructions, context, pictures, schema):
         stage="H3 分段提示词解析"
     if schema.__name__=="PhotoReading":
         stage="原片照片道具人物识别"
+    if schema.__name__=="ScriptBreakdown":
+        stage="剧本分镜拆解"
+    if schema.__name__ in {"ShootingPlan", "ShootingSequence"}:
+        stage="剧本分镜提示词"
     if schema is visual_inventory.Scan and context.get("scan_phase")=="verification":
         stage="镜头静帧补查"
     instructions+=output_instructions(schema)

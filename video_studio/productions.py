@@ -896,7 +896,12 @@ class Production:
 
     @staticmethod
     def video_preset_referenced(conn,preset_id):
-        return conn.execute("""SELECT 1 FROM productions WHERE state!='archived'
+        if conn.execute("""SELECT 1 FROM productions WHERE state!='archived'
+            AND json_extract(document,'$.video_configuration.id')=? LIMIT 1""",(preset_id,)).fetchone():
+            return True
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='script_dramas'").fetchone():
+            return False
+        return conn.execute("""SELECT 1 FROM script_dramas WHERE state!='complete'
             AND json_extract(document,'$.video_configuration.id')=? LIMIT 1""",(preset_id,)).fetchone() is not None
 
     def delete_media_preset(self,preset_id):

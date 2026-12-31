@@ -842,6 +842,40 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual([payload.pop("seed") for payload in payloads],seeds)
         self.assertEqual(payloads[0],payloads[1])
 
+    def test_h3_poll_reports_outages_recovers_and_limits_retries(self):
+        profile = MediaProfile(video_family="minimax-h3", minimax_protocol="h3-comfyui",
+                               minimax_model="MiniMax-H3", minimax_base="http://127.0.0.1:18188")
+        service = MediaServices(profile, {"minimax":"test-key"})
+        task = str(uuid4())
+        updates = []
+        success = {task:{"status":{"status_str":"success"}, "outputs":{"14":{"images":[
+            dict(type="output",filename="dramashift_h3_tela_"+"b"*32+".mp4")]}}}}
+        with (patch("video_studio.render_services.httpx.Client") as client,
+              patch("video_studio.render_services.time.sleep")):
+            get = client.return_value.__enter__.return_value.get
+            get.side_effect = [httpx.Response(502), httpx.ConnectError("offline"),
+                               httpx.Response(200,json={}), httpx.Response(200,json={"queue_running":[[1,task]]},
+                                   request=httpx.Request("GET","http://localhost/queue")),
+                               httpx.Response(200,json=success)]
+            url = service.await_video(task,on_poll=lambda *args:updates.append(args))
+            self.assertIn("/view?",url)
+            self.assertEqual([item[0] for item in updates],["retry","retry","running","succeeded"])
+            self.assertEqual(updates[1][2],2)
+            get.side_effect = [httpx.Response(502)]*5
+            with self.assertRaisesRegex(ServiceFailure,"连续 5 次.*原任务"):
+                service.await_video(task,on_poll=lambda *args:updates.append(args))
+
+    def test_h3_local_upload_bypasses_proxy_and_distinguishes_pre_submit_errors(self):
+        profile = MediaProfile(video_family="minimax-h3", minimax_protocol="h3-comfyui",
+                               minimax_model="MiniMax-H3", minimax_base="http://127.0.0.1:18188")
+        service = MediaServices(profile, {"minimax":"test-key"})
+        with (patch("video_studio.h3_comfyui.png_reference", return_value=("ref.png", b"image")),
+              patch("video_studio.render_services.httpx.post", return_value=httpx.Response(502)) as post):
+            with self.assertRaisesRegex(ServiceFailure, "502.*SSH.*尚未提交"):
+                service.submit_video("街道", [Path("ref.png")], 5, "9:16")
+            self.assertEqual(post.call_count, 1)
+            self.assertFalse(post.call_args.kwargs["trust_env"])
+
     def test_h3_depth_guide_uploads_exact_silent_segment_separately_from_pictures(self):
         from video_studio import h3_comfyui
 

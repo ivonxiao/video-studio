@@ -52,10 +52,20 @@ def schema_details(exc,secret,*,limit=3):
     for error in exc.errors(include_input=False,include_url=False,include_context=True)[:limit]:
         path=".".join(str(value) for value in error["loc"]) or "输出"
         kind=error["type"]
+        context=error.get("ctx") or {}
         description=descriptions.get(kind,safe_text(kind,secret))
         if kind in {"beat_character_count_mismatch","shot_asset_reference","shot_description_language"}:
             description=safe_text(error["msg"],secret)
-        length=(error.get("ctx") or {}).get("max_length")
+        if kind in {"script_action_timing", "script_dialogue_timing", "script_dialogue_changed",
+                    "script_shot_count", "script_unbound_actor", "script_h3_english"}:
+            description=safe_text(error["msg"],secret)
+            if kind=="script_h3_english":
+                description=f"H3 的 {context['field']} 需要使用英文"
+            if isinstance(context.get("shot_number"),int):
+                path=f"镜头 {context['shot_number']}"
+            elif isinstance(context.get("window"),int):
+                path=f"段内第 {context['window']} 镜"
+        length=context.get("max_length")
         if kind=="string_too_long" and isinstance(length,int):
             description=f"string_too_long，最多 {length} 字符，请压缩描述"
         issues.append(f"{safe_text(path,secret)}（{description}）")

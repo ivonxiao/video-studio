@@ -2,11 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert, Breadcrumb, Button, Drawer, Empty, Form, Grid, Input, Layout, Menu, Modal, Progress, Select, Skeleton, Space, Table, Upload, message,
 } from 'antd';
-import {AppstoreOutlined,ArrowRightOutlined,BarChartOutlined,CloudUploadOutlined,ControlOutlined,DeleteOutlined,FileImageOutlined,FolderOpenOutlined,MenuOutlined,PlaySquareOutlined,PlusOutlined,SearchOutlined,VideoCameraFilled} from '@ant-design/icons';
+import {AppstoreOutlined,ArrowRightOutlined,BarChartOutlined,CloudUploadOutlined,ControlOutlined,DeleteOutlined,FileImageOutlined,FileTextOutlined,FolderOpenOutlined,MenuOutlined,PlaySquareOutlined,PlusOutlined,SearchOutlined,VideoCameraFilled} from '@ant-design/icons';
 import {AssetMergeLimit,AutoReviewLimits,defaultAssetMergeLimit,defaultAutoReview,LimitInput} from './attempts.jsx';
 import Production from './production.jsx';
 import ModelSettings from './model-settings.jsx';
 import Usage from './usage.jsx';
+import ScriptDrama from './script-drama.jsx';
 import {appPath} from './app-path.js';
 import './workbench.css';
 
@@ -289,6 +290,16 @@ export default function Workbench({ request }) {
   const [form] = Form.useForm();
   const parsed=route.match(/^#\/projects\/([a-f0-9-]{36})(?:\/(overview|setup|assets|(delivery)(?:\/([a-f0-9-]{36})\/([a-f0-9-]{36}))?))?\/?$/);
   const costsRoute=route.match(/^#\/costs(?:\?(.*))?$/);
+  const dramaRoute=route.match(/^#\/script-dramas(?:\/(new|[a-f0-9-]{36})(?:\/episodes\/([1-9]\d*)|\/(assets|storyboard|delivery))?)?\/?$/);
+  const dramaId=dramaRoute?.[1] && dramaRoute[1]!=='new' ? dramaRoute[1] : null;
+  const dramaView=dramaRoute?.[2]?'delivery':dramaRoute?.[3]||'overview';
+  const dramaSections=[
+    {key:'overview',icon:<AppstoreOutlined/>,label:'制作总览'},
+    {key:'storyboard',icon:<FileTextOutlined/>,label:'剧本与分镜'},
+    {key:'assets',icon:<FileImageOutlined/>,label:'资产与造型'},
+    {key:'delivery',icon:<PlaySquareOutlined/>,label:'分集交付'},
+  ];
+  const projectArea=!costsRoute && !dramaRoute;
   const costParams=new URLSearchParams(costsRoute?.[1]);
   const projectId=parsed?.[1];
   const view=parsed?.[3] || parsed?.[2] || (project?.country && project?.videos.length?'overview':'setup');
@@ -301,8 +312,13 @@ export default function Workbench({ request }) {
   }
   const {md:desktop}=Grid.useBreakpoint();
   function navigate(key){
-    if((key==='projects'||key==='costs') && uploading)return;
-    window.location.hash=key==='projects'?'/':key==='costs'?'/costs':'/projects/'+projectId+'/'+key;
+    if(['projects','costs','script-dramas'].includes(key) && uploading)return;
+    if(dramaId && dramaSections.some(section=>section.key===key)){
+      window.location.hash='/script-dramas/'+dramaId+(key==='overview'?'':'/'+key);
+      setMobileNav(false);
+      return;
+    }
+    window.location.hash=key==='projects'?'/':['costs','script-dramas'].includes(key)?'/'+key:'/projects/'+projectId+'/'+key;
     setMobileNav(false);
   }
 
@@ -314,7 +330,7 @@ export default function Workbench({ request }) {
 
   useEffect(() => {
     let current = true;
-    if (costsRoute) return;
+    if (!projectArea) return;
     setLoading(true);
     setError(null);
     setDirty(false);
@@ -327,7 +343,7 @@ export default function Workbench({ request }) {
       if (current) setLoading(false);
     });
     return () => { current = false; };
-  }, [projectId, request, Boolean(costsRoute)]);
+  }, [projectId, request, projectArea]);
 
   function startProject() {
     form.resetFields();
@@ -381,11 +397,12 @@ export default function Workbench({ request }) {
   ];
   const sectionName=sections.find(s=>s.key===view)?.label;
   const rail=<><div className="brand-block"><span className="brand-mark"><VideoCameraFilled/></span>
-    <div><strong>Video Studio</strong><small>短剧转绘工作台</small></div></div>
-    <nav aria-label="工作台导航"><Menu mode="inline" selectedKeys={[costsRoute?'costs':projectId?view:'projects']} onClick={({key})=>navigate(key)}
+    <div><strong>Video Studio</strong><small>短剧制作工作台</small></div></div>
+    <nav aria-label="工作台导航"><Menu mode="inline" selectedKeys={[dramaId?dramaView:dramaRoute?'script-dramas':costsRoute?'costs':projectId?view:'projects']} onClick={({key})=>navigate(key)}
       items={[{key:'projects',icon:<FolderOpenOutlined/>,label:'短剧项目',disabled:uploading},
+        {key:'script-dramas',icon:<FileTextOutlined/>,label:'剧本生剧',disabled:uploading},
         {key:'costs',icon:<BarChartOutlined/>,label:'成本分析',disabled:uploading},
-        ...(projectId?[{type:'group',label:'当前项目',children:sections}]:[])]}/></nav>
+        ...(projectId||dramaId?[{type:'group',label:'当前项目',children:dramaId?dramaSections:sections}]:[])]}/></nav>
     <Button type="text" className="rail-settings" onClick={()=>openModel()} icon={<ControlOutlined/>}>模型配置</Button></>;
   return (
     <Layout className="studio-shell console-shell">
@@ -394,13 +411,17 @@ export default function Workbench({ request }) {
       <Drawer placement="left" size={240} title="工作台导航" open={!desktop&&mobileNav} onClose={()=>setMobileNav(false)} styles={{body:{padding:0}}}>{rail}</Drawer>
       <Layout className="console-body"><Layout.Header className="console-top">
         {!desktop&&<Button type="text" icon={<MenuOutlined/>} aria-label="打开导航" onClick={()=>setMobileNav(true)}/>}
-        <Breadcrumb items={costsRoute?[{title:'成本分析'}]:[{title:<a href="#/" onClick={e=>uploading&&e.preventDefault()}>短剧项目</a>},...(projectId&&project?[{title:project.title},{title:sectionName}]:[])]}/>
+        <Breadcrumb items={dramaRoute?[{title:<a href="#/script-dramas">剧本生剧</a>},
+          ...(dramaId?[{title:dramaSections.find(item=>item.key===dramaView)?.label}]:[])]:
+          costsRoute?[{title:'成本分析'}]:[{title:<a href="#/" onClick={e=>uploading&&e.preventDefault()}>短剧项目</a>},...(projectId&&project?[{title:project.title},{title:sectionName}]:[])]}/>
       </Layout.Header><Layout.Content className="studio-main">
+        {dramaRoute && <ScriptDrama route={dramaRoute[1]} episode={dramaRoute[2]} view={dramaView}
+          request={request} openModel={openModel} languageOptions={languageOptions}/>}
         {costsRoute && <Usage request={request} runId={costParams.get('run')} projectId={costParams.get('project')}
           settingsOpen={Boolean(modelPanel)}/>}
-        {!costsRoute && error && <Alert type="error" showIcon title={error} />}
-        {!costsRoute && loading && <Skeleton active />}
-        {!costsRoute && !loading && !error && !projectId && <ProjectList projects={projects} onCreate={startProject} onDelete={confirmDelete} />}
+        {projectArea && error && <Alert type="error" showIcon title={error} />}
+        {projectArea && loading && <Skeleton active />}
+        {projectArea && !loading && !error && !projectId && <ProjectList projects={projects} onCreate={startProject} onDelete={confirmDelete} />}
         {!loading && !error && project && project.id === projectId && (
           <>
             <div className="studio-heading studio-detail-heading">

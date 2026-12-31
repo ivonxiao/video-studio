@@ -18,6 +18,7 @@ from .productions import Production, production_router
 from .director import probe_vision
 from .render_services import ServiceFailure
 from .projects import ProjectStore, projects_router
+from .script_drama import drama_router
 from .store import Conflict, NotFound, Store
 
 
@@ -36,6 +37,7 @@ def create_app():
     app.include_router(projects_router(projects))
     manager = Production(projects)
     app.include_router(production_router(projects,manager))
+    app.include_router(drama_router(projects, manager))
 
     def settings_store():
         try:
@@ -53,13 +55,16 @@ def create_app():
             if origin is not None and origin != expected:
                 return JSONResponse({"detail": "请求来源不匹配"}, status_code=403)
             project_id = None
-            if request.url.path.startswith("/api/projects/"):
-                key, _, resource = request.url.path.removeprefix("/api/projects/").partition("/")
+            for prefix, scope in (("/api/projects/", ""), ("/api/script-dramas/", "script-")):
+                if not request.url.path.startswith(prefix):
+                    continue
+                key, _, resource = request.url.path.removeprefix(prefix).partition("/")
                 if request.method != "DELETE" or resource:
                     try:
-                        project_id = str(UUID(key))
+                        project_id = scope + str(UUID(key))
                     except ValueError:
                         pass
+                break
             try:
                 with projects.project_activity(project_id) if project_id else nullcontext():
                     response = await call_next(request)
@@ -98,6 +103,7 @@ def create_app():
                                   text_profiles=profiles)
         with projects.connect() as conn:
             options=[dict(row,deleted=False) for row in conn.execute("SELECT id,title FROM projects ORDER BY title")]
+            options.extend(dict(row, deleted=False) for row in conn.execute("SELECT id,title FROM script_dramas ORDER BY title"))
         active={item["id"] for item in options}
         options.extend(dict(item,deleted=True) for item in ledger.project_options() if item["id"] not in active)
         return {**report,"project_options":options}

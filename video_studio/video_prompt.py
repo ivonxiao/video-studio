@@ -15,6 +15,14 @@ ANNOTATED_REFERENCE = re.compile(rf"({REFERENCE})「([^」\n]+)」")
 DOUBLE_REFERENCE = re.compile(rf"({REFERENCE})(?!\d|第\d+格)(?:[ \t]*\1(?!\d|第\d+格))+")
 CATEGORIES = {"characters":"人物", "settings":"场景", "props":"道具"}
 CONTINUOUS_CAMERA = "同一镜头继续。"
+DIRECT_CUT_RULE = ("镜头时间为参考，可为完整动作与对白微调秒点。标为同一镜头的画面连续拍摄，"
+                   "其余镜号按分镜顺序直接硬切，不能用摇移、溶解或叠化把两个机位接成一个镜头。"
+                   "在本段结束前完成已列动作和台词。完成后保持分镜明确的画面状态。")
+REFERENCE_RETENTION_RULE = ("对应人物定稿锁定该角色的脸、发型及整套服装（颜色、材质、款式和配件）。"
+                            "同一角色从正面切到背面仍是同一个人，同一时刻同一角色只出现一次。"
+                            "同一造型的脸和服装不得与同行角色互换。"
+                            "道具的颜色、材质和造型以对应定稿图为准。场景的建筑外观、装修和配色以对应定稿图为准。"
+                            "按分镜描述安排人物相对位置、进出方向和画面占比，每镜只呈现该镜指定角色。")
 H3_SUMMARY_PREFIX = "段落概要："
 H3_BRAND_RULE = "Remove real-world brand names and logos. Use the assigned fictional brand only when the story requires one."
 H3_AUDIO_RULE = "Use the scripted dialogue only. Omit ambient sound, sound effects, and background music."

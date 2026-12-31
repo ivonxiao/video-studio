@@ -45,7 +45,8 @@
 .drama-asset-title .ant-tag { margin-inline-end: 0; }
 .drama-asset-title h3, .drama-shot-compare h3 { font-size: 14px; margin: 0 0 8px; overflow-wrap: anywhere; }
 .drama-asset-description, .drama-shot-compare p { overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.65; }
-.drama-asset-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(104px, 100%), 1fr)); gap: 8px; margin-top: auto; padding-top: 10px; }
+.drama-asset-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: auto; padding-top: 10px; }
+.drama-asset-actions > :first-child:nth-last-child(odd) { grid-column: 1 / -1; }
 .drama-asset-actions .ant-btn { padding-inline: 4px; gap: 4px; height: 30px; }
 .drama-board { margin-top: 20px; }
 .drama-board-head { padding-block: 14px; }

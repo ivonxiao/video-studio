@@ -4,27 +4,35 @@ import {appPath} from './app-path.js';
 import {ImagePreviewProvider} from './image-preview.jsx';
 import SegmentReferenceImages from './segment-reference-images.jsx';
 import {ASSET} from './script-assets.jsx';
-import {assetMarker,compilePrompt,namedPrompt,referenceLabel,speakerBindings} from './script-references.js';
+import {assetMarker,compilePrompt,namedPrompt,referenceLabel,referencePreview,speakerBindings} from './script-references.js';
 
 const PROMPT_LIMIT = 95000;
 const MODES = {onscreen:'现场对白',voiceover:'VO 旁白',offscreen:'OS 画外音'};
 
 function ReferencePanel({assets,ordered,format,versions,base,submitted,draft,shot}) {
+  const [view,setView] = useState('current');
+  const {items,canCompare,history} = referencePreview(ordered,versions,view==='original');
   const images = {};
-  const references = ordered.map((asset,i)=>{
-    const version = versions?.find(item=>item.id===asset.id);
-    const path = base+'/assets/'+asset.id;
-    images[asset.id] = {name:asset.name,unavailable:!version && !asset.ready,
-      previewUrl:appPath(version?path+'/references/'+version.revision:path+'?v='+(asset.image_revision||0))};
-    const state = submitted?'':asset.approved?' · 已核准':asset.ready?' · 待核准':'';
-    return {asset_ids:[asset.id],label:referenceLabel(format,i),name:asset.name,caption:ASSET[asset.kind]+state};
+  const references = items.map(({asset,number,unavailable,changed,path},i)=>{
+    images[asset.id] = {name:asset.name,unavailable,previewUrl:appPath(base+path)};
+    const version = number && !unavailable ? ' · V'+number : '';
+    const state = history || unavailable ? '' : asset.approved?' · 已核准':' · 待核准';
+    return {asset_ids:[asset.id],label:referenceLabel(format,i),name:asset.name,
+      caption:<>{ASSET[asset.kind]}{version}{state} {changed && <Tag color="orange" variant="filled" style={{lineHeight:'16px'}}>{history?'原图':'已更新'}</Tag>}</>};
   });
+  const approved = ordered.every(asset=>asset.ready && asset.approved);
+  const changed = items.some(item=>item.changed);
   const heading = submitted?'本段参考图顺序':draft?'草稿参考图顺序':'下次生成的参考图顺序';
+  const toggle = canCompare && <Segmented aria-label="参考图来源" value={view} onChange={setView}
+    options={[{label:approved?'当前核准图':'当前资产图',value:'current'},
+      {label:submitted?(shot.frames?'原视频参考图':'提交时参考图'):'草稿保存时参考图',value:'original'}]}/>;
   return <>
     <section>
-      <SegmentReferenceImages heading={heading} references={{reference_images:references}} images={images}
+      {changed && <Alert type="warning" showIcon style={{marginBottom:12}}
+        title="参考图已更新。生成新版本前，请核对或重新生成分镜提示词。"/>}
+      <SegmentReferenceImages heading={heading} headingActions={toggle} references={{reference_images:references}} images={images}
         emptyLabel="本段没有绑定画面参考图。"/>
-      {submitted && !versions && ordered.length>0 && <p className="form-hint">旧镜头未保存图片版本，按分镜绑定顺序显示当前资产图。</p>}
+      {submitted && !canCompare && ordered.length>0 && <p className="form-hint">旧镜头未保存完整图片版本，按分镜绑定顺序显示当前资产图。</p>}
     </section>
     <details className="source-shot-notes"><summary>剧本原文与镜头调度</summary>
       <section><strong>原文</strong><p>{shot.source}</p><strong>调度</strong><p>{shot.direction}</p></section>
@@ -156,7 +164,7 @@ export default function ShotVideo({track,take,episode,shot,assets,model,base,req
             options={[{label:'新版草稿',value:'draft'},{label:'原视频提示词',value:'original'}]}/>
           {showNew && <span className="form-hint">草稿仅修改下一次生成的提示词。生成新版本时使用当前核准图，原视频和提交记录保持不变。</span>}
         </Space>}
-        <ReferencePanel assets={assets} ordered={ordered} format={format} base={base}
+        <ReferencePanel key={showNew?'draft':'original'} assets={assets} ordered={ordered} format={format} base={base}
           versions={showNew?data.draft.versions:submitted?data.reference_versions:null}
           submitted={submitted&&!showNew} draft={editing||changed||showNew} shot={{...shot,...(showNew?data.draft:data)}}/>
         {!prepared ? <Alert type="info" showIcon title="分镜提示词待生成"

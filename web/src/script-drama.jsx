@@ -9,6 +9,7 @@ import {
 } from '@ant-design/icons';
 import {appPath} from './app-path.js';
 import {useRecentResult} from './result-notice.js';
+import {referencePreview} from './script-references.js';
 import ShotVideo from './script-shot-video.jsx';
 import {videoChoices} from './script-models.js';
 import {progressFor, videoStatus} from './script-progress.js';
@@ -599,6 +600,8 @@ function Project({id,episodeRoute,view,request,openModel}) {
   const gallery=assetsPage?assetScope(run,galleryScope,true):null;
   const galleryWork=assetsPage?assetScope(run,galleryScope):null;
   const proposed=confirmation?assetScope(run,confirmation):null;
+  const updatedRefs=confirmation?.retake ? referencePreview(proposed.assets,proposed.shots[0]?.sent_references)
+    .items.filter(item=>item.changed).map(item=>item.asset.name) : [];
   const checking=confirmation?.reviewOnly;
   const reviewAction=proposed?.canPrepare?'prepare-assets':(proposed?.canApprove||proposed?.empty)?'confirm-assets':null;
   const confirmEmpty=reviewAction==='confirm-assets'&&!proposed.canApprove;
@@ -814,6 +817,8 @@ function Project({id,episodeRoute,view,request,openModel}) {
         : confirmation.retake ? <p>仅提交当前段一次，使用{proposed.shots[0]?.has_prompt_draft?'已保存的新草稿':'选用版本的提示词'}和当前核准图，按实际调用计费。成功后自动选用新版本，原视频可随时切回。</p>
         : <p>{confirmation.resume && !proposed.shots.length?'将继续查询已提交的任务或合成已完成的镜头。':proposed.shots.length>0 ? `将提交 ${proposed.shots.length} 个视频请求，按模型实际调用计费。`
         : '将复用已生成的镜头合成成片。'}</p>}
+      {updatedRefs.length>0 && <Alert type="warning" showIcon title={'参考图已更新 · '+updatedRefs.join('、')}
+        description="这些核准图与原视频使用的图片不同。请确认提示词与新图一致，必要时先重新生成分镜提示词。"/>}
       {!checking && !writing && proposed.shots.some(s=>s.video_override) && <p>{proposed.shots.filter(s=>s.video_override).length} 个镜头使用单段设置。</p>}
       {recentEdit && checking && <Alert type="success" showIcon title={savedText}/>}
       {active && run.phase==='assets' && <Alert className="studio-notice" type="info" showIcon title={run.message}/>}

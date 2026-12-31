@@ -2,11 +2,11 @@ import React from 'react';
 import {Space,Tag} from 'antd';
 import {PreviewButton} from './image-preview.jsx';
 
-export default function SegmentReferenceImages({references,images,path,draft,updating,heading,emptyLabel}){
+export default function SegmentReferenceImages({references,images,path,draft,updating,heading,headingActions,emptyLabel}){
   const textAssets=(references.video_assets||[]).filter(asset=>asset.text_only);
   const title=heading || (draft?'草稿参考图顺序':'下次生成的参考图顺序');
   return <>
-    <h3>{title}</h3>
+    {headingActions ? <div className="pane-title"><h3>{title}</h3>{headingActions}</div> : <h3>{title}</h3>}
     {updating?<p>草稿引用待核对</p>:references.reference_images?.length?<ol className="segment-reference-slots" aria-label={title}>
       {references.reference_images.map(ref=><li key={ref.label}>
         <strong>{ref.label}</strong>

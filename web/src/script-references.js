@@ -38,3 +38,22 @@ export function speakerBindings(speaker,ordered,assets) {
     return actor?.kind==='character' && (speaker===actor.name || names.includes(actor.name)) ? [index] : [];
   });
 }
+
+// Revisions identify stored images. Gallery numbers are display labels only.
+export function referencePreview(assets, versions, original=false) {
+  const snapshots = new Map(versions?.map(item=>[item.id,item.revision]));
+  const canCompare = assets.length>0 && assets.every(asset=>snapshots.has(asset.id));
+  const history = original && canCompare;
+  const items = assets.map(asset=>{
+    const current = asset.image_revision ?? 0;
+    const saved = snapshots.get(asset.id);
+    const revision = history ? saved : current;
+    const number = asset.version_history?.find(item=>item.version===revision)?.number;
+    return {
+      asset, number, unavailable:!history && !asset.ready,
+      changed:saved!=null && saved!==current && !!asset.ready && !!asset.approved,
+      path:'/assets/'+asset.id+(history?'/references/'+revision:'?v='+revision),
+    };
+  });
+  return {canCompare, history, items};
+}

@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx
 import cv2
 import numpy as np
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from video_studio.admin import create_app
 from video_studio import currency, native_av, render_media, storyboard, video_work
@@ -1886,11 +1887,14 @@ class ProductionTest(unittest.TestCase):
                     redrawing=Production.read(conn,rid,pid)
                 self.assertTrue(redrawing["board"]["released"])
                 self.assertEqual(redrawing["episodes"],run["episodes"])
-                redrawing["image_redraw"]["item"]["status"]="ready"
+                candidate=redrawing["image_redraw"]["item"]
+                candidate["status"]="ready"
                 storyboard.finish_redraw(redrawing)
                 self.assertEqual(redrawing["state"],"completed")
                 self.assertEqual(redrawing["episodes"],run["episodes"])
-                self.assertEqual(redrawing["board"]["images"][asset]["previous_version"],version)
+                approved=redrawing["board"]["images"][asset]
+                self.assertEqual((approved["version"],approved["status"],approved["previous_version"]),
+                                 (version,"approved",candidate["version"]))
                 with closing(sqlite3.connect(db)) as conn, conn:
                     Production.write(conn,redrawing)
                 response=client.post(f"{path}/agent",json=dict(action="read_source_shots",
@@ -1952,6 +1956,11 @@ class ProductionTest(unittest.TestCase):
             picked=switch(actor,new_cast,9).raise_for_status().json()
             self.assertNotIn("provider_asset",picked["board"]["images"][actor])
             switch(photo,new_photo,10).raise_for_status()
+            deleted=client.post(base+"/design",json=dict(action="delete_version",image_id=photo,
+                                                        image_version=old_photo,revision=11)).raise_for_status().json()
+            self.assertEqual([v["version"] for v in deleted["board"]["images"][photo]["version_history"]],[new_photo])
+            self.assertEqual(client.get(base+"/images/"+old_photo).status_code,200)
+            self.assertEqual(switch(photo,old_photo,12).status_code,409)
             with closing(sqlite3.connect(db)) as conn:
                 updated=Production.read(conn,rid,pid)
             self.assertNotIn("provider_asset",updated["board"]["images"][actor])
@@ -1959,7 +1968,46 @@ class ProductionTest(unittest.TestCase):
             self.assertEqual(updated["state"],"completed")
             launch.assert_not_called()
 
-    def test_scene_keeps_two_completed_versions_after_repeated_regeneration(self):
+    def test_asset_edit_uses_selected_image_and_a_local_edit_prompt(self):
+        eid, asset, old_version = [str(uuid4()) for _ in range(3)]
+        actor = dict(id=asset, kind="characters", name="医生", note="角色描述", episode=eid, index=0,
+                     version=old_version, refs=[], status="approved", design_format=storyboard.CHARACTER_TURNAROUND)
+        run = dict(state="design", episodes=[dict(id=eid, clips=[{}])], agent={},
+                   board=dict(revision=0, images={asset:actor}, released=False))
+        args = dict(action="redraw", redraw_mode="edit", image_id=asset, image_version=old_version, revision=0)
+        manager = SimpleNamespace(submit_once=lambda run,item,field,send:send())
+        services = TestServices()
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / f"design-{old_version}.jpg"
+            services.image(None,None,"", (96,64),source)
+            with self.assertRaisesRegex(HTTPException, "请填写图片修改要求"):
+                storyboard.edit(run, storyboard.DesignEdit(**args), folder=folder)
+            with self.assertRaisesRegex(HTTPException, "这张图已更新"):
+                storyboard.edit(run, storyboard.DesignEdit(**{**args,"image_version":str(uuid4())},note="改衣领"), folder=folder)
+            storyboard.edit(run, storyboard.DesignEdit(**args,note="仅将衣领改为深蓝色"), folder=folder)
+            candidate = run["image_redraw"]["item"]
+            self.assertEqual(storyboard.redraw_status(run)["mode"],"edit")
+            self.assertEqual(run["board"]["images"][asset]["version"],old_version)
+            with patch.object(services,"image",wraps=services.image) as image:
+                storyboard.generate(manager,run,folder,services,candidate)
+            original, secondary, prompt, size, _ = image.call_args.args
+            self.assertEqual((original,secondary,size),(source,None,(96,64)))
+            self.assertIn("Apply only the changes specified below.",prompt)
+            self.assertIn("仅将衣领改为深蓝色",prompt)
+            self.assertNotIn("Cast a new fictional performer",prompt)
+            storyboard.finish_redraw(run)
+            self.assertEqual(candidate["status"],"ready")
+            self.assertEqual(actor["version"],old_version)
+            self.assertEqual(actor["status"],"approved")
+            self.assertEqual(candidate["edited_from_version"],old_version)
+            self.assertEqual(candidate["design_format"],storyboard.CHARACTER_TURNAROUND)
+            self.assertTrue(source.is_file())
+            self.assertNotIn("edit_source_version",candidate)
+            storyboard.edit(run, storyboard.DesignEdit(action="redraw",image_id=asset,revision=run["board"]["revision"]))
+            self.assertNotIn("edit_source_version",run["image_redraw"]["item"])
+
+    def test_asset_history_keeps_candidates_and_can_delete_or_edit_an_older_version(self):
         eid,asset,first=[str(uuid4()) for _ in range(3)]
         room=dict(id=asset,kind="settings",name="书房",note="门朝向走廊",episode=eid,index=0,version=first,refs=[],status="pending")
         run=dict(country="US",locale="en-US",art_direction={},state="design",
@@ -1969,24 +2017,43 @@ class ProductionTest(unittest.TestCase):
         services=TestServices()
         with TemporaryDirectory() as tmp:
             folder=Path(tmp)
-            storyboard.generate(manager,run,folder,services,room)
-            def redraw():
-                storyboard.edit(run,storyboard.DesignEdit(action="redraw",image_id=asset,revision=run["board"]["revision"]))
+            def choose(action, **values):
+                storyboard.edit(run,storyboard.DesignEdit(action=action,image_id=asset,
+                    revision=run["board"]["revision"],**values),folder=folder)
+
+            def redraw(**values):
+                choose("redraw",**values)
                 candidate=run["image_redraw"]["item"]
                 storyboard.generate(manager,run,folder,services,candidate)
                 storyboard.finish_redraw(run)
-                return run["board"]["images"][asset]
+                return candidate["version"]
 
-            second=redraw()["version"]
-            current=redraw()
-            third=current["version"]
-            self.assertEqual([v["version"] for v in storyboard.retained_versions(current)],[third,second])
-            storyboard.edit(run,storyboard.DesignEdit(action="activate_version",image_id=asset,image_version=second,
-                                                       revision=run["board"]["revision"]),folder=folder)
-            self.assertEqual((current["version"],current["status"],current["previous_version"]),(second,"approved",third))
-            self.assertEqual(current["design_format"],storyboard.LOCALIZED_LOCATION)
-            self.assertEqual(services.image_count,3)
-            self.assertTrue(storyboard.image_file(folder,{"version":first}).is_file())
+            storyboard.generate(manager,run,folder,services,room)
+            choose("approve")
+            second,third,fourth,fifth=[redraw() for _ in range(4)]
+            self.assertEqual((room["version"],room["status"]),(first,"approved"))
+            self.assertEqual([v["version"] for v in storyboard.retained_versions(room)],[fifth,fourth,third,second,first])
+            with patch.object(services,"image",wraps=services.image) as image:
+                sixth=redraw(redraw_mode="edit",image_version=second,note="只修改台灯颜色")
+            self.assertEqual(image.call_args.args[0],storyboard.image_file(folder,{"version":second}))
+            self.assertEqual(room["version"],first)
+
+            with self.assertRaisesRegex(HTTPException,"请先切换核准版"):
+                choose("delete_version",image_version=first)
+            choose("delete_version",image_version=second)
+            self.assertTrue(storyboard.image_file(folder,{"version":second}).is_file())
+            with self.assertRaisesRegex(HTTPException,"备选版已更新"):
+                choose("activate_version",image_version=second)
+
+            choose("activate_version",image_version=third)
+            versions=storyboard.public(run["board"])["images"][asset]["version_history"]
+            self.assertEqual([v["version"] for v in versions],[sixth,fifth,fourth,third,first])
+            self.assertEqual([v["number"] for v in versions],[6,5,4,3,1])
+            self.assertEqual(versions[0]["source_number"],2)
+            self.assertEqual(versions[0]["generation_mode"],"edit")
+            self.assertEqual((room["version"],room["status"],room["previous_version"]),(third,"approved",sixth))
+            self.assertEqual(room["design_format"],storyboard.LOCALIZED_LOCATION)
+            self.assertEqual(services.image_count,6)
 
     def test_cut_dialogue_uses_one_window_and_split_shot_keeps_action_order(self):
         from video_studio.source_shots import timeline
